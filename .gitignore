@@ -1,0 +1,42 @@
+# Build & distribution artifacts (never commit)
+dist/
+build/
+.build-cache/
+*.spec.bak
+*.rar
+*.zip
+*.7z
+
+# Third-party offline converter binaries (keep local for packaging)
+tools/oda/
+
+# Rust build artifacts
+rust/**/target/
+rust/**/dist/
+
+# Runtime outputs & caches
+output/
+archive/
+*.log
+.cache/
+
+# Python bytecode & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Template backups & temporary files
+*.bak
+*.tmp
+~$*
+
+# IDE / OS noise
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

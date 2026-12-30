@@ -1,0 +1,25 @@
+{
+  "name": "J40-local-uniform-trial",
+  "description": "2026-10-21新版规则：单宗统一圈径、合并同角近点、J先挪位后统一缩字、局部同名分叉",
+  "drawing": {
+    "adjacency_tolerance_m": 0.02,
+    "point_symbol_mode": "parcel_uniform",
+    "point_text_mm": 2.0,
+    "minimum_point_text_mm": 1.6,
+    "uniform_J_font": true,
+    "allow_junction_font_exceptions": true,
+    "junction_minimum_point_text_mm": 1.0,
+    "point_position_step_mm": 0.35,
+    "owner_max_rotation_deg": 0.0,
+    "inner_ambiguity_distance_mm": 6.0,
+    "owner_group_radius_mm": 18.0,
+    "owner_group_branch_mm": 30.0,
+    "owner_interior_targets": true,
+    "owner_leader_style": "oblique",
+    "minimum_separator_length_mm": 8.0
+  },
+  "controls": {
+    "corner_cluster_mm": 1.8,
+    "require_junction_points": true
+  }
+}

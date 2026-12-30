@@ -1,0 +1,12 @@
+{
+  "requests": [
+    {"key": "J1", "text": "J1", "anchor": [20, 20], "height": 2.5, "width": 3, "font_height": 1.8, "priority": 100, "max_distance": 12},
+    {"key": "J2", "text": "J2", "anchor": [22, 20], "height": 2.5, "width": 3, "font_height": 1.8, "priority": 100, "max_distance": 12},
+    {"key": "owner", "text": "Owner", "anchor": [40, 40], "height": 3, "width": 9, "font_height": 2, "priority": 60, "allow_leader": false,
+     "allowed_region": {"type": "Polygon", "coordinates": [[[32, 32], [50, 32], [50, 48], [32, 48], [32, 32]]]}}
+  ],
+  "obstacles": [],
+  "bounds": {"type": "Polygon", "coordinates": [[[0, 0], [60, 0], [60, 60], [0, 60], [0, 0]]]},
+  "scale": 500,
+  "clearance": 0.3
+}

@@ -1,0 +1,16 @@
+[package]
+name = "parcel_fast"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "parcel_fast"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22.6", features = ["extension-module"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
