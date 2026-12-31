@@ -149,6 +149,7 @@ class ParcelApp:
         self.adaptive_max_pts = text(form.adaptive_max_pts)
         self.adaptive_max_area_err_pct = text(form.adaptive_max_area_err_pct)
         self.j1_anchor_source = text(form.j1_anchor_source)
+        self.j_font_mode = text(form.j_font_mode)
         self.point_label_density_mode = text(form.point_label_density_mode)
         self.dense_j_min_dist_mm = text(form.dense_j_min_dist_mm)
         self.owner_label_style = text(form.owner_label_style)
@@ -289,7 +290,7 @@ class ParcelApp:
                          self.preset, self.topology_clean_mode, self.topology_gap_tol_m, self.topology_hole_max_m2,
                          self.fallback_neighbor_source, self.neighbor_crs_shift_x, self.thinning_mode,
                          self.adaptive_max_pts, self.adaptive_max_area_err_pct, self.j1_anchor_source,
-                         self.point_label_density_mode, self.dense_j_min_dist_mm, self.owner_label_style,
+                         self.j_font_mode, self.point_label_density_mode, self.dense_j_min_dist_mm, self.owner_label_style,
                          self.owner_dedup_mode, self.four_sides_mode, self.uncovered_owner_label,
                          self.parcel_boundary_lineweight, self.area_mode, self.jzd_show_building_footprint,
                          self.djdcb_engine, self.djdcb_line_pos, self.djdcb_anchor_j1, self.djdcb_todo_mode,
@@ -388,6 +389,7 @@ class ParcelApp:
                        adaptive_max_pts=self.adaptive_max_pts.get(),
                        adaptive_max_area_err_pct=self.adaptive_max_area_err_pct.get(),
                        j1_anchor_source=self.j1_anchor_source.get(),
+                       j_font_mode=self.j_font_mode.get(),
                        point_label_density_mode=self.point_label_density_mode.get(),
                        dense_j_min_dist_mm=self.dense_j_min_dist_mm.get(),
                        owner_label_style=self.owner_label_style.get(),
@@ -447,6 +449,7 @@ class ParcelApp:
                                 (self.adaptive_max_pts, form.adaptive_max_pts or '100'),
                                 (self.adaptive_max_area_err_pct, form.adaptive_max_area_err_pct or '1.5'),
                                 (self.j1_anchor_source, form.j1_anchor_source),
+                                (self.j_font_mode, form.j_font_mode or 'auto'),
                                 (self.point_label_density_mode, form.point_label_density_mode or 'all'),
                                 (self.dense_j_min_dist_mm, form.dense_j_min_dist_mm or '4.6'),
                                 (self.owner_label_style, form.owner_label_style or 'classic'),

@@ -1,15 +1,27 @@
 """Exterior separator-sector partitioning and sector-confined label placement."""
 import math
+import numpy as np
 import shapely
+from shapely import covers, get_num_coordinates, points, prepare
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import nearest_points, polylabel, polygonize, unary_union
 from shapely.prepared import prep
 
 from adjoining import line_parts
-from rust_accel import buffer_cached
+from rust_accel import buffer_cached, register_cache_clearer, simplify_cached
 
 _SECTOR_CAND_CACHE = {}
 _SECTOR_BAND_CACHE = {}
+_ERODED_SECTOR_CACHE = {}
+
+
+def clear_sector_caches():
+    _SECTOR_CAND_CACHE.clear()
+    _SECTOR_BAND_CACHE.clear()
+    _ERODED_SECTOR_CACHE.clear()
+
+
+register_cache_clearer(clear_sector_caches)
 
 
 def _extend_separator_ray(line, geometry, frame, unit):
@@ -163,24 +175,39 @@ def match_contact_sector(contact_geom, sectors, geometry, unit):
 
 def contact_outward_normal(contact_geom, polygon, unit):
     """Return (nx, ny, coherence) weighted average outward unit normal along an exterior arc."""
-    nx_sum = ny_sum = l_sum = 0.0
+    prepare(polygon)
     probe_d = max(0.02 * unit, 1e-4)
+    a_list, b_list = [], []
     for line in line_parts(contact_geom):
         coords = list(line.coords)
-        for a, b in zip(coords, coords[1:]):
-            seg_l = math.hypot(b[0] - a[0], b[1] - a[1])
-            if seg_l <= 1e-9:
-                continue
-            mx, my = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
-            tx, ty = (b[0] - a[0]) / seg_l, (b[1] - a[1]) / seg_l
-            nx, ny = ty, -tx
-            if polygon.covers(Point(mx + nx * probe_d, my + ny * probe_d)):
-                nx, ny = -nx, -ny
-            nx_sum += nx * seg_l
-            ny_sum += ny * seg_l
-            l_sum += seg_l
-    if l_sum <= 1e-9:
+        if len(coords) >= 2:
+            a_list.extend(coords[:-1])
+            b_list.extend(coords[1:])
+    if not a_list:
         return (0.0, 0.0, 0.0)
+    a_arr = np.asarray(a_list, dtype=np.float64)[:, :2]
+    b_arr = np.asarray(b_list, dtype=np.float64)[:, :2]
+    d_arr = b_arr - a_arr
+    seg_l = np.hypot(d_arr[:, 0], d_arr[:, 1])
+    ok = seg_l > 1e-9
+    if not np.any(ok):
+        return (0.0, 0.0, 0.0)
+    a_arr = a_arr[ok]
+    b_arr = b_arr[ok]
+    d_arr = d_arr[ok]
+    seg_l = seg_l[ok]
+    mid = (a_arr + b_arr) * 0.5
+    tx = d_arr[:, 0] / seg_l
+    ty = d_arr[:, 1] / seg_l
+    nx = ty
+    ny = -tx
+    probes = points(np.column_stack((mid[:, 0] + nx * probe_d, mid[:, 1] + ny * probe_d)))
+    inside = covers(polygon, probes)
+    nx = np.where(inside, -nx, nx)
+    ny = np.where(inside, -ny, ny)
+    nx_sum = float(np.sum(nx * seg_l))
+    ny_sum = float(np.sum(ny * seg_l))
+    l_sum = float(np.sum(seg_l))
     mag = math.hypot(nx_sum, ny_sum)
     if mag <= 1e-9:
         return (0.0, 0.0, 0.0)
@@ -204,33 +231,44 @@ def sector_candidate_centers(contact_geom, sector_poly, width, height, unit, geo
         return ()
     mid = primary.interpolate(0.5, normalized=True)
     support = (abs(nx) * width + abs(ny) * height) / 2.0
-    sector_prep = prep(sector_poly)
-    candidates = []
+    prepare(sector_poly)
+    xs, ys, scores = [], [], []
     # Sample outward along the sector normal, plus gentle lateral shifts to fit oblique wedges
     for gap_mm in (10, 14, 18, 8, 22, 6, 26):
         dist = support + gap_mm * unit
         base_x, base_y = mid.x + nx * dist, mid.y + ny * dist
         for shift_mm in (0, 4, -4, 8, -8, 14, -14, 20, -20):
-            cx = base_x + tx * shift_mm * unit
-            cy = base_y + ty * shift_mm * unit
-            rect = box(cx - width / 2.0, cy - height / 2.0, cx + width / 2.0, cy + height / 2.0)
-            if sector_prep.covers(rect):
-                score = abs(shift_mm) * 1.2 + abs(gap_mm - 12.0) * 0.6
-                candidates.append((score, (cx, cy)))
-    # Also probe along the eroded sector interior (handles skewed wedges like J6-J8!)
-    eroded = sector_poly.buffer(-min(width, height) * 0.45)
+            xs.append(base_x + tx * shift_mm * unit)
+            ys.append(base_y + ty * shift_mm * unit)
+            scores.append(abs(shift_mm) * 1.2 + abs(gap_mm - 12.0) * 0.6)
+    xs_arr = np.asarray(xs, dtype=np.float64)
+    ys_arr = np.asarray(ys, dtype=np.float64)
+    hw, hh = width * 0.5, height * 0.5
+    rects = shapely.box(xs_arr - hw, ys_arr - hh, xs_arr + hw, ys_arr + hh)
+    ok_mask = covers(sector_poly, rects)
+    candidates = [(scores[i], (float(xs_arr[i]), float(ys_arr[i]))) for i in np.flatnonzero(ok_mask)]
+    # Cached simplified erode proxy ONLY for seed point; final rects verified against exact sector_poly
+    erode_r = round(min(width, height) * 0.45, 3)
+    ek = (id(sector_poly), erode_r)
+    hit_e = _ERODED_SECTOR_CACHE.get(ek)
+    if hit_e is not None and hit_e[0] is sector_poly:
+        eroded = hit_e[1]
+    else:
+        sec_proxy = simplify_cached(sector_poly, max(0.25 * unit, 1.0)) if get_num_coordinates(sector_poly) > 300 else sector_poly
+        eroded = sec_proxy.buffer(-erode_r, quad_segs=4)
+        if len(_ERODED_SECTOR_CACHE) > 512:
+            _ERODED_SECTOR_CACHE.clear()
+        _ERODED_SECTOR_CACHE[ek] = (sector_poly, eroded)
     if not eroded.is_empty:
         parts = [eroded] if eroded.geom_type == 'Polygon' else [
             p for p in getattr(eroded, 'geoms', ()) if p.geom_type == 'Polygon' and p.area > 0]
         if parts:
-            # Find closest point in eroded sector to the ideal outward point
             ideal = Point(mid.x + nx * (support + 12 * unit), mid.y + ny * (support + 12 * unit))
             for part in parts:
                 pt = nearest_points(ideal, part)[1]
                 for probe in (pt, part.representative_point()):
-                    rect = box(probe.x - width / 2.0, probe.y - height / 2.0,
-                               probe.x + width / 2.0, probe.y + height / 2.0)
-                    if sector_prep.covers(rect):
+                    rect = box(probe.x - hw, probe.y - hh, probe.x + hw, probe.y + hh)
+                    if sector_poly.covers(rect):
                         d_mm = probe.distance(ideal) / max(unit, 1e-9)
                         candidates.append((d_mm + 2.0, (probe.x, probe.y)))
     seen = set()
@@ -292,11 +330,19 @@ def centered_sector_candidate_centers(
         usable_clean = usable.difference(soft_avoid) if not soft_avoid.is_empty else usable
         if usable_clean.is_empty:
             usable_clean = usable
-        band_grid = {}
+        # Conservative simplified proxy ONLY for coarse polylabel seed band!
+        # All final candidate boxes are verified & scored against EXACT sector_poly, geometry.boundary & soft_avoid.
+        geom_band = simplify_cached(geometry, max(1.2 * unit, 5.0)) if get_num_coordinates(geometry) > 150 else geometry
+        contact_band = simplify_cached(contact_geom, max(2.0 * unit, 10.0)) if get_num_coordinates(contact_geom) > 40 else contact_geom
+        if get_num_coordinates(contact_band) > 40:
+            contact_band = contact_band.convex_hull
+        band_grid = {"_geom_band": geom_band, "_contact_band": contact_band}
         if len(_SECTOR_BAND_CACHE) > 512:
             _SECTOR_BAND_CACHE.clear()
         _SECTOR_BAND_CACHE[band_key] = (contact_geom, sector_poly, (usable, soft_avoid, usable_clean, band_grid))
 
+    geom_band = band_grid["_geom_band"]
+    contact_band = band_grid["_contact_band"]
     min_inscribed = min(width, height) * 0.48
     best_band = None
     for inner_gap_mm in (11.5, 9.0, 6.0, 3.0):
@@ -305,8 +351,8 @@ def centered_sector_candidate_centers(
             if cell_key in band_grid:
                 cell_val = band_grid[cell_key]
             else:
-                inner_excl = buffer_cached(geometry, round(inner_gap_mm * unit, 4), 6)
-                outer_buf = buffer_cached(contact_geom, round(r_out_mm * unit, 4), 6)
+                inner_excl = buffer_cached(geom_band, round(inner_gap_mm * unit, 4), 2)
+                outer_buf = buffer_cached(contact_band, round(r_out_mm * unit, 4), 2)
                 band = usable_clean.intersection(outer_buf).difference(inner_excl)
                 cell_val = None
                 if not band.is_empty:
@@ -333,7 +379,7 @@ def centered_sector_candidate_centers(
         if "fallback" in band_grid:
             best_band = band_grid["fallback"]
         else:
-            fallback_band = usable.difference(buffer_cached(geometry, round(2.5 * unit, 4), 6))
+            fallback_band = usable.difference(buffer_cached(geom_band, round(2.5 * unit, 4), 2))
             parts = [] if fallback_band.is_empty else (
                 [fallback_band] if (fallback_band.geom_type == "Polygon" and fallback_band.area > 0) else [
                     p for p in getattr(fallback_band, "geoms", ()) if p.geom_type == "Polygon" and p.area > 0
@@ -347,15 +393,15 @@ def centered_sector_candidate_centers(
             band_grid["fallback"] = fb_val
             best_band = fb_val
 
-    sector_prep = prep(sector_poly)
+    prepare(sector_poly)
     sec_bnd = sector_poly.boundary
     geom_bnd = geometry.boundary
-    shapely.prepare(sec_bnd)
-    shapely.prepare(geom_bnd)
-    if not soft_avoid.is_empty:
-        shapely.prepare(soft_avoid)
+    prepare(sec_bnd)
+    prepare(geom_bnd)
+    has_avoid = not soft_avoid.is_empty
+    if has_avoid:
+        prepare(soft_avoid)
 
-    scored = []
     raw_pts = []
     if best_band is not None:
         pole = best_band[1]
@@ -369,29 +415,42 @@ def centered_sector_candidate_centers(
     for xy in sector_candidate_centers(contact_geom, sector_poly, width, height, unit, geometry, direction):
         raw_pts.append(xy)
 
-    pole_xy = (best_band[1].x, best_band[1].y) if best_band is not None else None
-    hw, hh = width * 0.5, height * 0.5
-    for cx, cy in raw_pts:
-        rect = box(cx - hw, cy - hh, cx + hw, cy + hh)
-        if not sector_prep.covers(rect):
-            continue
-        d_bnd_mm = rect.distance(geom_bnd) / max(unit, 1e-9)
-        d_sec_mm = rect.distance(sec_bnd) / max(unit, 1e-9)
-        d_pole_mm = math.hypot(cx - pole_xy[0], cy - pole_xy[1]) / max(unit, 1e-9) if pole_xy is not None else 0.0
-        pen_bnd = 5.0 * max(0.0, 11.5 - d_bnd_mm) + 0.50 * max(0.0, d_bnd_mm - 26.0)
-        pen_sec = 4.5 * max(0.0, 6.0 - d_sec_mm) - 0.30 * min(d_sec_mm, 18.0)
-        pen_avoid = 220.0 if (not soft_avoid.is_empty and soft_avoid.intersects(rect)) else 0.0
-        score = pen_bnd + pen_sec + 0.45 * d_pole_mm + pen_avoid
-        scored.append((score, (cx, cy)))
-
-    seen = set()
-    ordered = []
-    for _, xy in sorted(scored, key=lambda item: item[0]):
-        k = (round(xy[0], 3), round(xy[1], 3))
-        if k not in seen:
-            seen.add(k)
-            ordered.append(xy)
-    res_tup = tuple(ordered[:48])
+    if not raw_pts:
+        res_tup = ()
+    else:
+        pts_arr = np.asarray(raw_pts, dtype=np.float64)
+        hw, hh = width * 0.5, height * 0.5
+        rects = shapely.box(pts_arr[:, 0] - hw, pts_arr[:, 1] - hh, pts_arr[:, 0] + hw, pts_arr[:, 1] + hh)
+        ok_idx = np.flatnonzero(covers(sector_poly, rects))
+        if len(ok_idx) == 0:
+            res_tup = ()
+        else:
+            ok_rects = rects[ok_idx]
+            ok_xy = pts_arr[ok_idx]
+            inv_u = 1.0 / max(unit, 1e-9)
+            d_bnd_mm = shapely.distance(ok_rects, geom_bnd) * inv_u
+            d_sec_mm = shapely.distance(ok_rects, sec_bnd) * inv_u
+            if best_band is not None:
+                d_pole_mm = np.hypot(ok_xy[:, 0] - best_band[1].x, ok_xy[:, 1] - best_band[1].y) * inv_u
+            else:
+                d_pole_mm = np.zeros(len(ok_idx), dtype=np.float64)
+            avoid_hit = shapely.intersects(soft_avoid, ok_rects) if has_avoid else np.zeros(len(ok_idx), dtype=bool)
+            pen_bnd = 5.0 * np.maximum(0.0, 11.5 - d_bnd_mm) + 0.50 * np.maximum(0.0, d_bnd_mm - 26.0)
+            pen_sec = 4.5 * np.maximum(0.0, 6.0 - d_sec_mm) - 0.30 * np.minimum(d_sec_mm, 18.0)
+            pen_avoid = np.where(avoid_hit, 220.0, 0.0)
+            score_arr = pen_bnd + pen_sec + 0.45 * d_pole_mm + pen_avoid
+            order = np.argsort(score_arr, kind="stable")
+            seen = set()
+            ordered = []
+            for pos in order:
+                cx, cy = float(ok_xy[pos, 0]), float(ok_xy[pos, 1])
+                k = (round(cx, 3), round(cy, 3))
+                if k not in seen:
+                    seen.add(k)
+                    ordered.append((cx, cy))
+                    if len(ordered) >= 48:
+                        break
+            res_tup = tuple(ordered)
     if len(_SECTOR_CAND_CACHE) > 2048:
         _SECTOR_CAND_CACHE.clear()
     _SECTOR_CAND_CACHE[cache_key] = (contact_geom, sector_poly, res_tup)

@@ -1,6 +1,7 @@
 """模块化界址点抽稀策略、外部 J1 起点锚定与过密点号“留圈隐号”显示。"""
 from __future__ import annotations
 
+import heapq
 import math
 from pathlib import Path
 import re
@@ -8,7 +9,203 @@ import re
 import ezdxf
 import shapefile
 from shapely import force_2d
-from shapely.geometry import Point, Polygon, shape
+from shapely.geometry import MultiPolygon, Point, Polygon, shape
+from shapely.validation import explain_validity
+
+
+def _vw_thin_ring(coords: list[tuple[float, float]], locked_set: set[int], target_n: int) -> list[int]:
+    """Visvalingam-Whyatt O(N log N) effective-area thinning preserving locked vertices."""
+    m = len(coords)
+    if m <= target_n or m <= 4:
+        return list(range(m))
+    prev = [(i - 1) % m for i in range(m)]
+    nxt = [(i + 1) % m for i in range(m)]
+    alive = [True] * m
+
+    def _tri_area(i: int) -> float:
+        if i in locked_set:
+            return 1e18
+        p0, p1, p2 = coords[prev[i]], coords[i], coords[nxt[i]]
+        return 0.5 * abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]))
+
+    heap = [(_tri_area(i), i) for i in range(m)]
+    heapq.heapify(heap)
+    rem = m
+    while rem > target_n and heap:
+        a, i = heapq.heappop(heap)
+        if not alive[i] or i in locked_set:
+            continue
+        cur_a = _tri_area(i)
+        if abs(cur_a - a) > 1e-6:
+            continue
+        alive[i] = False
+        rem -= 1
+        pi, ni = prev[i], nxt[i]
+        nxt[pi] = ni
+        prev[ni] = pi
+        if pi not in locked_set:
+            heapq.heappush(heap, (_tri_area(pi), pi))
+        if ni not in locked_set:
+            heapq.heappush(heap, (_tri_area(ni), ni))
+    return [i for i in range(m) if alive[i]]
+
+
+def _dedup_locked_indices(
+    coords: list[tuple[float, float]],
+    locked: set[int],
+    min_dist_m: float,
+    protect_idx: int | None = None,
+) -> set[int]:
+    if min_dist_m <= 0 or len(locked) <= 1:
+        return set(locked)
+    ordered = sorted(locked)
+    kept: list[int] = []
+    for idx in ordered:
+        if protect_idx is not None and idx == protect_idx:
+            kept = [
+                k for k in kept
+                if math.hypot(coords[k][0] - coords[idx][0], coords[k][1] - coords[idx][1]) >= min_dist_m
+            ]
+            kept.append(idx)
+            continue
+        if any(math.hypot(coords[idx][0] - coords[k][0], coords[idx][1] - coords[k][1]) < min_dist_m for k in kept):
+            continue
+        kept.append(idx)
+    return set(kept)
+
+
+def vw_make_control_points(
+    geometry,
+    tolerance: float = 0.0,
+    locked_by_ring=None,
+    target_max_pts: int = 200,
+    max_area_err_pct: float = 1.5,
+    extra_locked_count: int = 0,
+    junc_dedup_m: float = 0.0,
+    prefix: str = "J",
+    start_policy: str = "northwest_junction",
+    preserve_turns: bool = True,
+    turn_threshold: float = 60.0,
+):
+    """对特大复杂外环（>400 顶点）执行面积优先的 Visvalingam-Whyatt O(N log N) 抽稀。
+
+    仅用于生成候选 J 界址点显示序列，绝不修改原始法律边界。
+    """
+    import shp_to_dxf as cad
+
+    rings_list = list(cad.iter_rings(geometry))
+    outer_entry = next(((p, role, r, coords) for p, role, r, coords in rings_list if (p, r) == (0, 0)), None)
+    if outer_entry is None or len(outer_entry[3]) <= 400:
+        return cad.make_control_points(
+            geometry, tolerance, locked_by_ring=locked_by_ring, prefix=prefix,
+            start_policy=start_policy, preserve_turns=preserve_turns, turn_threshold=turn_threshold,
+        )
+
+    points, reports = [], []
+    selected_rings = {}
+    number = 1
+    orig_area = max(float(geometry.area), 1.0)
+    max_err = max(float(max_area_err_pct), 0.1) / 100.0
+    eff_target = max(int(target_max_pts), 200) if orig_area >= 200000.0 else max(int(target_max_pts), 40)
+    if extra_locked_count > 0:
+        eff_target = max(max(60, eff_target // 2), eff_target - int(extra_locked_count))
+
+    for part, role, ring, coords in rings_list:
+        raw_junc = set((locked_by_ring or {}).get((part, ring), ()))
+        start, start_reason = cad.northwest_start(coords, raw_junc if start_policy == "northwest_junction" else ())
+        if (part, ring) == (0, 0) and len(coords) > 400:
+            dedup_junc = (
+                _dedup_locked_indices(coords, raw_junc, float(junc_dedup_m), protect_idx=start)
+                if (junc_dedup_m > 0 and len(raw_junc) > int(eff_target * 0.75))
+                else set(raw_junc)
+            )
+            locked_set = set(dedup_junc)
+            if start is not None and 0 <= start < len(coords):
+                locked_set.add(start)
+            min_n = len(locked_set) + 10
+            # Fast single O(N log N) sweep: search around eff_target first, expand upward only if area err > max_err
+            cand_targets = sorted({
+                max(min_n, eff_target + d)
+                for d in range(-40, 1, 5)
+                if max(min_n, eff_target + d) < len(coords)
+            }) or [len(coords)]
+            best_idx, best_err = None, 1e9
+            for tgt in cand_targets:
+                idxs = _vw_thin_ring(coords, locked_set, tgt)
+                pg = Polygon([coords[i] for i in idxs])
+                if not pg.is_valid:
+                    pg = pg.buffer(0)
+                err = abs(float(pg.area) - orig_area) / orig_area
+                if err < best_err:
+                    best_err = err
+                    best_idx = idxs
+            if best_err > max_err:
+                for step_up in (25, 50, 100, 200):
+                    tgt = min(len(coords), eff_target + step_up)
+                    if tgt >= len(coords):
+                        break
+                    idxs = _vw_thin_ring(coords, locked_set, tgt)
+                    pg = Polygon([coords[i] for i in idxs])
+                    if not pg.is_valid:
+                        pg = pg.buffer(0)
+                    err = abs(float(pg.area) - orig_area) / orig_area
+                    if err < best_err:
+                        best_err = err
+                        best_idx = idxs
+                    if err <= max_err:
+                        break
+            indices = sorted(best_idx) if best_idx is not None else list(range(len(coords)))
+            if start in indices:
+                sk = indices.index(start)
+                indices = indices[sk:] + indices[:sk]
+            turns = {}
+            locked = dedup_junc
+        else:
+            junctions = raw_junc
+            turns = cad.significant_turns(coords, tolerance, turn_threshold) if preserve_turns else {}
+            locked = junctions | set(turns)
+            indices = cad.select_control_vertices(coords, tolerance, start=start, locked=locked)
+
+        selected_rings.setdefault(part, {})[ring] = [coords[index] for index in indices]
+        reports.append({
+            "part": part,
+            "role": role,
+            "ring": ring,
+            "locked_vertex_indices": sorted(locked),
+            "junction_indices": sorted(locked if (part, ring) == (0, 0) else raw_junc),
+            "significant_turns": turns,
+            "start_index": start,
+            "start_reason": start_reason,
+            **cad.compute_thinning_report(coords, indices),
+        })
+        for index in indices:
+            points.append({
+                "name": f"{prefix}{number}",
+                "xy": coords[index],
+                "source": "vw_thinning" if (part, ring) == (0, 0) and len(coords) > 400 else "trial_thinning",
+                "part": part,
+                "role": role,
+                "ring": ring,
+                "vertex_index": index,
+                "retention_reason": (
+                    "junction" if index in locked
+                    else "significant_turn" if index in turns
+                    else start_reason if index == start
+                    else "area_control"
+                ),
+            })
+            number += 1
+
+    candidate_parts = [
+        Polygon(rings[0], [rings[i] for i in sorted(rings) if i])
+        for rings in selected_rings.values()
+    ]
+    candidate = candidate_parts[0] if len(candidate_parts) == 1 else MultiPolygon(candidate_parts)
+    for report in reports:
+        report["combined_candidate_valid"] = bool(candidate.is_valid)
+        report["combined_candidate_validity_reason"] = explain_validity(candidate)
+        report["combined_check_scope"] = "candidate chords only; exported source boundary is unchanged"
+    return points, reports
 
 
 def choose_adaptive_paper_tolerance_mm(
@@ -43,29 +240,34 @@ def choose_adaptive_paper_tolerance_mm(
     max_sym_err = max(max_err * 3.0, 0.04)
     for tol_m in tol_grid:
         pts, _ = cad.make_control_points(
-            main_geom, tol_m, locks, "J", "northwest_junction", True, float(significant_turn_deg)
+            main_geom, tol_m, locks, "J", "northwest_junction", True, float(significant_turn_deg),
+            include_report=False,
         )
         outer = [p for p in pts if (int(p.get("part", 0)), int(p.get("ring", 0))) == (0, 0)]
         n_pts = len(pts)
         if n_pts <= eff_max_pts and first_under_limit is None:
             first_under_limit = tol_m
-        if len(outer) < 3:
+        if len(outer) < 3 or tol_m > max_tol_m:
             continue
         poly = Polygon([p["xy"] for p in outer])
         if not poly.is_valid:
             poly = poly.buffer(0)
         err = abs(float(poly.area) - orig_area) / orig_area
+        if err > fb_err:
+            continue
+        if n_pts > eff_max_pts:
+            # 仅记录超点数备选，跳过昂贵的 symmetric_difference
+            best_over_limit_tol = tol_m
+            continue
         try:
             sym_err = float(main_geom.symmetric_difference(poly).area) / orig_area
         except Exception:
             sym_err = err
-        if n_pts <= eff_max_pts and err <= max_err and sym_err <= max_sym_err and tol_m <= max_tol_m:
+        if err <= max_err and sym_err <= max_sym_err:
             # 优先取同时满足面积误差与对称差限差的最大容差，防止正负面积抵消且兼顾图面整洁与速度
             best_clean_tol = tol_m
-        elif n_pts <= eff_max_pts and err <= fb_err and sym_err <= max(fb_err * 3.0, 0.08) and tol_m <= max_tol_m:
+        elif err <= fb_err and sym_err <= max(fb_err * 3.0, 0.08):
             fallback_tol = tol_m
-        elif err <= fb_err and tol_m <= max_tol_m:
-            best_over_limit_tol = tol_m
     if best_clean_tol is not None:
         return round(best_clean_tol / unit, 2)
     if fallback_tol is not None:

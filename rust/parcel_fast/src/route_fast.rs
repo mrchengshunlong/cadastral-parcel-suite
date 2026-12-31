@@ -72,12 +72,110 @@ fn is_gentle_polyline(pts: &[(f64, f64)]) -> bool {
     true
 }
 
+struct RouteGrid {
+    x0: f64,
+    y0: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Vec<u32>>,
+    oversized: Vec<u32>,
+}
+
+impl RouteGrid {
+    fn build(aabbs: impl Iterator<Item = Aabb>, count: usize) -> Option<Self> {
+        if count <= 24 {
+            return None;
+        }
+        let items: Vec<Aabb> = aabbs.collect();
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for bb in &items {
+            if bb.x1 < bb.x0 || bb.y1 < bb.y0 {
+                continue;
+            }
+            x0 = x0.min(bb.x0);
+            y0 = y0.min(bb.y0);
+            x1 = x1.max(bb.x1);
+            y1 = y1.max(bb.y1);
+        }
+        if !x0.is_finite() {
+            return None;
+        }
+        let nx = 24usize;
+        let ny = 24usize;
+        let pad = 1e-9;
+        let gx0 = x0 - pad;
+        let gy0 = y0 - pad;
+        let inv_dx = 1.0 / ((x1 + pad) - gx0).max(1e-9);
+        let inv_dy = 1.0 / ((y1 + pad) - gy0).max(1e-9);
+        let mut cells = vec![Vec::new(); nx * ny];
+        let mut oversized = Vec::new();
+        for (idx, bb) in items.iter().enumerate() {
+            if bb.x1 < bb.x0 || bb.y1 < bb.y0 {
+                continue;
+            }
+            let cx0 = (((bb.x0 - gx0) * inv_dx) * nx as f64).floor().clamp(0.0, (nx - 1) as f64) as usize;
+            let cx1 = (((bb.x1 - gx0) * inv_dx) * nx as f64).floor().clamp(0.0, (nx - 1) as f64) as usize;
+            let cy0 = (((bb.y0 - gy0) * inv_dy) * ny as f64).floor().clamp(0.0, (ny - 1) as f64) as usize;
+            let cy1 = (((bb.y1 - gy0) * inv_dy) * ny as f64).floor().clamp(0.0, (ny - 1) as f64) as usize;
+            let span = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+            if span > 36 {
+                oversized.push(idx as u32);
+            } else {
+                for cy in cy0..=cy1 {
+                    let row = cy * nx;
+                    for cx in cx0..=cx1 {
+                        cells[row + cx].push(idx as u32);
+                    }
+                }
+            }
+        }
+        Some(Self { x0: gx0, y0: gy0, inv_dx, inv_dy, nx, ny, cells, oversized })
+    }
+
+    #[inline]
+    fn query(&self, bb: &Aabb, out: &mut Vec<u32>, seen: &mut Vec<u32>, stamp: &mut u32) {
+        out.clear();
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            seen.fill(0);
+            *stamp = 1;
+        }
+        let s = *stamp;
+        let cx0 = (((bb.x0 - self.x0) * self.inv_dx) * self.nx as f64).floor().clamp(0.0, (self.nx - 1) as f64) as usize;
+        let cx1 = (((bb.x1 - self.x0) * self.inv_dx) * self.nx as f64).floor().clamp(0.0, (self.nx - 1) as f64) as usize;
+        let cy0 = (((bb.y0 - self.y0) * self.inv_dy) * self.ny as f64).floor().clamp(0.0, (self.ny - 1) as f64) as usize;
+        let cy1 = (((bb.y1 - self.y0) * self.inv_dy) * self.ny as f64).floor().clamp(0.0, (self.ny - 1) as f64) as usize;
+        for &idx in &self.oversized {
+            out.push(idx);
+        }
+        for cy in cy0..=cy1 {
+            let row = cy * self.nx;
+            for cx in cx0..=cx1 {
+                for &idx in &self.cells[row + cx] {
+                    let ui = idx as usize;
+                    if seen[ui] != s {
+                        seen[ui] = s;
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[pyclass]
 pub struct RustRouteScene {
     hard: Vec<Geom2D>,
     hard_aabbs: Vec<Aabb>,
+    hard_grid: Option<RouteGrid>,
     boundary_segs: Vec<((f64, f64), (f64, f64), Aabb)>,
     boundary_aabb: Aabb,
+    boundary_grid: Option<RouteGrid>,
     ring_masks: Vec<Poly2D>,
 }
 
@@ -160,11 +258,16 @@ impl RustRouteScene {
             }
         }
 
+        let hard_grid = RouteGrid::build(hard_aabbs.iter().copied(), hard_aabbs.len());
+        let boundary_grid = RouteGrid::build(boundary_segs.iter().map(|s| s.2), boundary_segs.len());
+
         Ok(Self {
             hard,
             hard_aabbs,
+            hard_grid,
             boundary_segs,
             boundary_aabb,
+            boundary_grid,
             ring_masks,
         })
     }
@@ -205,6 +308,11 @@ pub fn route_filter_options(
 
     let mut out = Vec::new();
     let mut best_score: Option<(usize, f64)> = None;
+    let mut q_buf: Vec<u32> = Vec::new();
+    let mut b_seen: Vec<u32> = if scene.boundary_grid.is_some() { vec![0; scene.boundary_segs.len()] } else { Vec::new() };
+    let mut b_stamp: u32 = 0;
+    let mut h_seen: Vec<u32> = if scene.hard_grid.is_some() { vec![0; scene.hard_aabbs.len()] } else { Vec::new() };
+    let mut h_stamp: u32 = 0;
 
     for (orig_idx, line_len, pts) in indexed {
         if line_len > limit || !is_simple_polyline(&pts) || !is_gentle_polyline(&pts) {
@@ -240,18 +348,37 @@ pub fn route_filter_options(
         // Check boundary overlap length > 1e-7
         if !scene.boundary_segs.is_empty() && scene.boundary_aabb.intersects(&line_aabb) {
             let mut ov = 0.0;
-            for w in pts.windows(2) {
-                let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
-                for &(c, d, ref bseg) in &scene.boundary_segs {
-                    if sb.intersects(bseg) {
-                        ov += seg_overlap_len(w[0].0, w[0].1, w[1].0, w[1].1, c.0, c.1, d.0, d.1);
-                        if ov > 1e-7 {
-                            break;
+            if let Some(ref bgrid) = scene.boundary_grid {
+                for w in pts.windows(2) {
+                    let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
+                    bgrid.query(&sb, &mut q_buf, &mut b_seen, &mut b_stamp);
+                    for &bi in &q_buf {
+                        let (c, d, ref bseg) = scene.boundary_segs[bi as usize];
+                        if sb.intersects(bseg) {
+                            ov += seg_overlap_len(w[0].0, w[0].1, w[1].0, w[1].1, c.0, c.1, d.0, d.1);
+                            if ov > 1e-7 {
+                                break;
+                            }
                         }
                     }
+                    if ov > 1e-7 {
+                        break;
+                    }
                 }
-                if ov > 1e-7 {
-                    break;
+            } else {
+                for w in pts.windows(2) {
+                    let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
+                    for &(c, d, ref bseg) in &scene.boundary_segs {
+                        if sb.intersects(bseg) {
+                            ov += seg_overlap_len(w[0].0, w[0].1, w[1].0, w[1].1, c.0, c.1, d.0, d.1);
+                            if ov > 1e-7 {
+                                break;
+                            }
+                        }
+                    }
+                    if ov > 1e-7 {
+                        break;
+                    }
                 }
             }
             if ov > 1e-7 {
@@ -282,24 +409,50 @@ pub fn route_filter_options(
         // Check hard obstacles: fail fast on ANY non-own intersection; collect own intersections
         let mut blocked_hard = false;
         let mut hit_own = Vec::new();
-        for (i, bb) in scene.hard_aabbs.iter().enumerate() {
-            if !bb.intersects(&line_aabb) {
-                continue;
-            }
-            let mut hits = false;
-            for w in pts.windows(2) {
-                let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
-                if scene.hard[i].intersects_seg(w[0].0, w[0].1, w[1].0, w[1].1, &sb) {
-                    hits = true;
-                    break;
+        if let Some(ref hgrid) = scene.hard_grid {
+            hgrid.query(&line_aabb, &mut q_buf, &mut h_seen, &mut h_stamp);
+            for &hi in &q_buf {
+                let i = hi as usize;
+                if !scene.hard_aabbs[i].intersects(&line_aabb) {
+                    continue;
+                }
+                let mut hits = false;
+                for w in pts.windows(2) {
+                    let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
+                    if scene.hard[i].intersects_seg(w[0].0, w[0].1, w[1].0, w[1].1, &sb) {
+                        hits = true;
+                        break;
+                    }
+                }
+                if hits {
+                    if own_indices.contains(&i) {
+                        hit_own.push(i);
+                    } else {
+                        blocked_hard = true;
+                        break;
+                    }
                 }
             }
-            if hits {
-                if own_indices.contains(&i) {
-                    hit_own.push(i);
-                } else {
-                    blocked_hard = true;
-                    break;
+        } else {
+            for (i, bb) in scene.hard_aabbs.iter().enumerate() {
+                if !bb.intersects(&line_aabb) {
+                    continue;
+                }
+                let mut hits = false;
+                for w in pts.windows(2) {
+                    let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
+                    if scene.hard[i].intersects_seg(w[0].0, w[0].1, w[1].0, w[1].1, &sb) {
+                        hits = true;
+                        break;
+                    }
+                }
+                if hits {
+                    if own_indices.contains(&i) {
+                        hit_own.push(i);
+                    } else {
+                        blocked_hard = true;
+                        break;
+                    }
                 }
             }
         }
@@ -310,12 +463,27 @@ pub fn route_filter_options(
         // Count boundary crossings
         let mut cross_pts: HashSet<(i64, i64)> = HashSet::new();
         if !scene.boundary_segs.is_empty() && scene.boundary_aabb.intersects(&line_aabb) {
-            for w in pts.windows(2) {
-                let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
-                for &(c, d, ref bseg) in &scene.boundary_segs {
-                    if sb.intersects(bseg) {
-                        if let Some((px, py)) = seg_seg_point(w[0].0, w[0].1, w[1].0, w[1].1, c.0, c.1, d.0, d.1) {
-                            cross_pts.insert(((px * 1e7).round() as i64, (py * 1e7).round() as i64));
+            if let Some(ref bgrid) = scene.boundary_grid {
+                for w in pts.windows(2) {
+                    let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
+                    bgrid.query(&sb, &mut q_buf, &mut b_seen, &mut b_stamp);
+                    for &bi in &q_buf {
+                        let (c, d, ref bseg) = scene.boundary_segs[bi as usize];
+                        if sb.intersects(bseg) {
+                            if let Some((px, py)) = seg_seg_point(w[0].0, w[0].1, w[1].0, w[1].1, c.0, c.1, d.0, d.1) {
+                                cross_pts.insert(((px * 1e7).round() as i64, (py * 1e7).round() as i64));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for w in pts.windows(2) {
+                    let sb = Aabb::from_seg(w[0].0, w[0].1, w[1].0, w[1].1);
+                    for &(c, d, ref bseg) in &scene.boundary_segs {
+                        if sb.intersects(bseg) {
+                            if let Some((px, py)) = seg_seg_point(w[0].0, w[0].1, w[1].0, w[1].1, c.0, c.1, d.0, d.1) {
+                                cross_pts.insert(((px * 1e7).round() as i64, (py * 1e7).round() as i64));
+                            }
                         }
                     }
                 }

@@ -40,6 +40,7 @@ from thinning_strategies import (
     match_j1_anchor_for_parcel,
     rotate_points_to_anchor,
     thin_dense_point_labels_in_dxf,
+    vw_make_control_points,
 )
 from topology_clean import (
     backfill_open_gaps_from_fallback,
@@ -191,6 +192,65 @@ class ThinningAndJ1Tests(unittest.TestCase):
             self.assertIn("J1", labels)
             self.assertIn("J6", labels)
             self.assertLess(len(labels), 10)
+
+    def test_vw_make_control_points_large_ring_preserves_area_and_locks(self):
+        # 600-vertex sinusoidal ring: VW thinning reduces to target count with <1.5% area error and keeps locks
+        pts_ring = [
+            (
+                1000.0 + (200.0 + 25.0 * math.sin(12 * math.pi * i / 600)) * math.cos(2 * math.pi * i / 600),
+                2000.0 + (200.0 + 25.0 * math.sin(12 * math.pi * i / 600)) * math.sin(2 * math.pi * i / 600),
+            )
+            for i in range(600)
+        ]
+        poly = Polygon(pts_ring)
+        locks = {(0, 0): {100, 300, 450}}
+        pts, reports = vw_make_control_points(
+            poly, tolerance=5.0, locked_by_ring=locks, target_max_pts=120, max_area_err_pct=1.5,
+        )
+        self.assertLessEqual(len(pts), 150)
+        self.assertGreaterEqual(len(pts), 60)
+        kept_indices = {p["vertex_index"] for p in pts}
+        self.assertTrue({100, 300, 450}.issubset(kept_indices))
+        self.assertTrue(all(p["source"] == "vw_thinning" for p in pts))
+        approx = Polygon([p["xy"] for p in pts])
+        if not approx.is_valid:
+            approx = approx.buffer(0)
+        self.assertLessEqual(abs(approx.area - poly.area) / poly.area, 0.015)
+        self.assertTrue(reports[0]["combined_candidate_valid"])
+
+        # Small ring (<= 400 vertices) delegates to standard make_control_points
+        small = Polygon(pts_ring[::6])
+        s_pts, _ = vw_make_control_points(small, tolerance=2.0, target_max_pts=50)
+        self.assertTrue(all(p["source"] == "trial_thinning" for p in s_pts))
+
+    def test_adaptive_j_font_mm_and_ui_toggle_roundtrip(self):
+        from control_rules import adaptive_j_font_mm
+        from point_association import check_joint_association
+
+        self.assertEqual(adaptive_j_font_mm(500), (2.0, 1.6))
+        self.assertEqual(adaptive_j_font_mm(2000), (2.0, 1.6))
+        self.assertEqual(adaptive_j_font_mm(5000), (1.8, 1.4))
+        self.assertEqual(adaptive_j_font_mm(15000), (1.5, 1.2))
+        self.assertEqual(adaptive_j_font_mm(50000), (1.3, 1.1))
+
+        # Default j_font_mode is 'auto'; 'manual' survives to_config -> from_config
+        f_default = JobForm()
+        self.assertEqual(f_default.j_font_mode, "auto")
+        self.assertNotIn("j_font_mode", f_default.to_config().get("drawing_options", {}))
+        f_manual = JobForm(j_font_mode="manual")
+        cfg = f_manual.to_config()
+        self.assertEqual(cfg["drawing_options"]["j_font_mode"], "manual")
+        f_back = JobForm.from_config(cfg)
+        self.assertEqual(f_back.j_font_mode, "manual")
+
+        # Dual lower-bound + unmasked dominance proof matches exact assignment on well-separated ring
+        ring = Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]).exterior
+        anchors = {"point:J1": (0.0, 50.0), "point:J2": (100.0, 50.0), "point:J3": (50.0, 100.0)}
+        centers = {"point:J1": (-5.0, 50.0), "point:J2": (105.0, 50.0), "point:J3": (50.0, 105.0)}
+        proof = check_joint_association(centers, anchors, set(anchors), clearance=0.4, ring=ring)
+        self.assertTrue(proof["valid"])
+        self.assertEqual(len(proof["gaps"]), 3)
+        self.assertTrue(all(g["alternative_extra_distance"] > g["required_margin"] for g in proof["gaps"]))
 
 
 class OwnerDedupAndSignTests(unittest.TestCase):

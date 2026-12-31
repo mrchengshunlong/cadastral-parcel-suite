@@ -279,6 +279,21 @@ def divider_tail_is_readable(line, other_lines, unit):
                if other.distance(root)>1e-7)
 
 
+_INTERIOR_BUFFER_CACHE: dict[int, tuple[object, object, object]] = {}
+
+
+def _clear_interior_cache():
+    _INTERIOR_BUFFER_CACHE.clear()
+
+
+try:
+    from rust_accel import HAS_RUST as _HAS_RUST, get_rust_geom as _get_rust_geom, register_cache_clearer as _reg_clear
+    _reg_clear(_clear_interior_cache)
+except Exception:
+    _HAS_RUST = False
+    _get_rust_geom = None
+
+
 def stub_passes_audit(ray: LineString, anchor: Vec, parcel_boundary: BaseGeometry,
                       parcel_geom: Optional[BaseGeometry] = None,
                       root_tol: float = 0.02) -> bool:
@@ -288,15 +303,30 @@ def stub_passes_audit(ray: LineString, anchor: Vec, parcel_boundary: BaseGeometr
     root = Point(anchor)
     try:
         hit = ray.intersection(parcel_boundary)
-        if not hit.difference(root.buffer(root_tol)).is_empty:
+        if not hit.is_empty and not hit.difference(root.buffer(root_tol)).is_empty:
             return False
     except Exception:
         return False
     if parcel_geom is not None:
         try:
-            interior = parcel_geom.buffer(-0.002)
-            if not interior.is_empty and ray.intersection(interior).length > 1e-7:
-                return False
+            pid = id(parcel_geom)
+            cached = _INTERIOR_BUFFER_CACHE.get(pid)
+            if cached is not None and cached[0] is parcel_geom:
+                interior, core_rg = cached[1], cached[2]
+            else:
+                interior = parcel_geom.buffer(-0.002)
+                core_rg = _get_rust_geom(interior) if (_HAS_RUST and _get_rust_geom is not None and not interior.is_empty) else None
+                if len(_INTERIOR_BUFFER_CACHE) > 16:
+                    _INTERIOR_BUFFER_CACHE.clear()
+                _INTERIOR_BUFFER_CACHE[pid] = (parcel_geom, interior, core_rg)
+            if not interior.is_empty:
+                if core_rg is not None:
+                    cs = ray.coords
+                    for i in range(len(cs) - 1):
+                        if not core_rg.seg_clear(cs[i][0], cs[i][1], cs[i + 1][0], cs[i + 1][1], 1e-7):
+                            return False
+                elif ray.intersection(interior).length > 1e-7:
+                    return False
         except Exception:
             return False
     return True

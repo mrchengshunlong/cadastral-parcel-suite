@@ -569,6 +569,14 @@ class OptionsPage(SetupPage):
         self.workers = Stepper(adv, theme, app.workers, 1, app.max_workers, 1, width=4)
         form.add('并行进程数', self.workers, '建议 8–%d（自动按核心数匹配）' % app.max_workers)
 
+        self.j_font_mode = Segmented(
+            adv, theme, app.j_font_mode,
+            [('auto', '自动（随比例尺）'), ('manual', '手动（2.0/1.6mm）')],
+            'card', min_width=108,
+        )
+        form.add('界址点 J 字高策略', self.j_font_mode,
+                 '默认按比例尺自动匹配清晰字高（≤1:2000 为 2.0/1.6mm，1:15000 为 1.5/1.2mm，>1:25000 为 1.3/1.1mm），兼顾观感与排版速度')
+
         tol_box = ttk.Frame(adv, style='card.TFrame')
         self.tolerance = Stepper(tol_box, theme, app.tolerance, 0, 30, .5, width=4, decimals=1)
         self.tolerance.grid(row=0, column=0)

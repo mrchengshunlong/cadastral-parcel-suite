@@ -5,6 +5,7 @@ are explicitly flagged; near edges are not confirmed adjacency. All distances
 use map units.
 """
 from math import ceil, hypot, isfinite, atan2, cos, sin, radians
+import math
 import numpy as np
 from shapely import covers, points, prepare
 import shapely
@@ -14,6 +15,177 @@ from shapely.geometry import LineString, Point, Polygon, MultiPolygon
 from shapely.ops import linemerge, nearest_points, unary_union, substring
 from shapely.prepared import prep
 from shapely.strtree import STRtree
+
+
+class _RingProjector:
+    """Exact STRtree + NumPy point-to-polyline projector (~60x+ faster than GEOS line_locate_point)."""
+
+    __slots__ = ("ax", "ay", "dx", "dy", "l2", "lens", "cum", "vmap", "total", "seg_tree")
+
+    def __init__(self, coords):
+        xy = np.asarray(coords, dtype=np.float64)[:, :2]
+        self.ax = xy[:-1, 0]
+        self.ay = xy[:-1, 1]
+        self.dx = np.diff(xy[:, 0])
+        self.dy = np.diff(xy[:, 1])
+        raw_l2 = self.dx * self.dx + self.dy * self.dy
+        self.l2 = np.maximum(raw_l2, 1e-30)
+        self.lens = np.sqrt(raw_l2)
+        self.cum = np.concatenate(([0.0], np.cumsum(self.lens)))[:-1]
+        self.total = float(self.cum[-1] + self.lens[-1]) if len(self.lens) else 0.0
+        self.vmap = {}
+        for i in range(len(self.cum)):
+            k = (float(self.ax[i]), float(self.ay[i]))
+            if k not in self.vmap:
+                self.vmap[k] = float(self.cum[i])
+        if len(self.lens):
+            segs = np.stack((xy[:-1], xy[1:]), axis=1)
+            self.seg_tree = STRtree(shapely.linestrings(segs))
+        else:
+            self.seg_tree = None
+
+    def project_xy(self, pts_xy):
+        n = len(pts_xy)
+        stations = np.empty(n, dtype=np.float64)
+        if n == 0 or self.seg_tree is None:
+            return stations
+        j = self.seg_tree.nearest(points(pts_xy))
+        ax_j = self.ax[j]
+        ay_j = self.ay[j]
+        dx_j = self.dx[j]
+        dy_j = self.dy[j]
+        t = np.clip(((pts_xy[:, 0] - ax_j) * dx_j + (pts_xy[:, 1] - ay_j) * dy_j) / self.l2[j], 0.0, 1.0)
+        stations[:] = self.cum[j] + t * self.lens[j]
+        return stations
+
+    def project_one(self, x, y):
+        hit = self.vmap.get((x, y))
+        if hit is not None:
+            return hit
+        return float(self.project_xy(np.array([[x, y]], dtype=np.float64))[0])
+
+
+def _pt_seg_dist_sq_py(px, py, ax, ay, bx, by):
+    dx = bx - ax
+    dy = by - ay
+    len2 = dx * dx + dy * dy
+    if len2 <= 0.0:
+        ex = px - ax
+        ey = py - ay
+        return ex * ex + ey * ey
+    t = ((px - ax) * dx + (py - ay) * dy) / len2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    ex = px - (ax + t * dx)
+    ey = py - (ay + t * dy)
+    return ex * ex + ey * ey
+
+
+def _line_close_to_point_py(coords, px, py, gap_sq):
+    for i in range(len(coords) - 1):
+        a = coords[i]
+        b = coords[i + 1]
+        if _pt_seg_dist_sq_py(px, py, a[0], a[1], b[0], b[1]) < gap_sq:
+            return True
+    return False
+
+
+def _seg_seg_dist_matrix_np(segs_a, segs_b):
+    """Exact vectorized 2D segment-segment distance matrix: (M,2,2) x (N,2,2) -> (M,N)."""
+    a0 = segs_a[:, 0, :][:, None, :]
+    a1 = segs_a[:, 1, :][:, None, :]
+    b0 = segs_b[:, 0, :][None, :, :]
+    b1 = segs_b[:, 1, :][None, :, :]
+    u = a1 - a0
+    v = b1 - b0
+    eps = 1e-12
+    d1 = u[..., 0] * (b0[..., 1] - a0[..., 1]) - u[..., 1] * (b0[..., 0] - a0[..., 0])
+    d2 = u[..., 0] * (b1[..., 1] - a0[..., 1]) - u[..., 1] * (b1[..., 0] - a0[..., 0])
+    d3 = v[..., 0] * (a0[..., 1] - b0[..., 1]) - v[..., 1] * (a0[..., 0] - b0[..., 0])
+    d4 = v[..., 0] * (a1[..., 1] - b0[..., 1]) - v[..., 1] * (a1[..., 0] - b0[..., 0])
+    cross_hit = ((d1 > eps) & (d2 < -eps) | (d1 < -eps) & (d2 > eps)) & (
+        (d3 > eps) & (d4 < -eps) | (d3 < -eps) & (d4 > eps)
+    )
+    uu = np.maximum(u[..., 0] * u[..., 0] + u[..., 1] * u[..., 1], 1e-30)
+    vv = np.maximum(v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1], 1e-30)
+
+    def _pt_seg_d2(px, py, s0x, s0y, dx, dy, len2):
+        t = np.clip(((px - s0x) * dx + (py - s0y) * dy) / len2, 0.0, 1.0)
+        ex = px - (s0x + t * dx)
+        ey = py - (s0y + t * dy)
+        return ex * ex + ey * ey
+
+    dd1 = _pt_seg_d2(a0[..., 0], a0[..., 1], b0[..., 0], b0[..., 1], v[..., 0], v[..., 1], vv)
+    dd2 = _pt_seg_d2(a1[..., 0], a1[..., 1], b0[..., 0], b0[..., 1], v[..., 0], v[..., 1], vv)
+    dd3 = _pt_seg_d2(b0[..., 0], b0[..., 1], a0[..., 0], a0[..., 1], u[..., 0], u[..., 1], uu)
+    dd4 = _pt_seg_d2(b1[..., 0], b1[..., 1], a0[..., 0], a0[..., 1], u[..., 0], u[..., 1], uu)
+    min_d2 = np.minimum(np.minimum(dd1, dd2), np.minimum(dd3, dd4))
+    min_d2 = np.where(cross_hit, 0.0, min_d2)
+    return np.sqrt(min_d2)
+
+
+def _prune_pool_diverse(rays, anchor_xy, cap=96):
+    """Keep top `cap` lowest-cost rays while preserving 2-degree angular diversity."""
+    if len(rays) <= cap:
+        return rays
+    ax, ay = anchor_xy
+    kept = []
+    seen_buckets = set()
+    overflow = []
+    for cost_idx, ray in enumerate(rays):
+        tx, ty = ray.coords[-1][0] - ax, ray.coords[-1][1] - ay
+        bucket = (int(round(math.degrees(atan2(ty, tx)) / 2.0)), len(ray.coords) > 2)
+        if bucket not in seen_buckets:
+            seen_buckets.add(bucket)
+            kept.append((cost_idx, ray))
+            if len(kept) >= cap:
+                break
+        else:
+            overflow.append((cost_idx, ray))
+    if len(kept) < cap and overflow:
+        kept.extend(overflow[: cap - len(kept)])
+    kept.sort(key=lambda item: item[0])
+    return [ray for _, ray in kept]
+
+
+def _pool_dist_matrix(pa, pb):
+    """Exact distance matrix using vectorized NumPy for 2/3-point polylines, else Shapely fallback."""
+    na, nb = len(pa), len(pb)
+    if na == 0 or nb == 0:
+        return np.zeros((na, nb), dtype=np.float64)
+    lens_a = [len(r.coords) for r in pa]
+    lens_b = [len(r.coords) for r in pb]
+    if max(lens_a) > 3 or max(lens_b) > 3:
+        return shapely.distance(np.asarray(pa, dtype=object)[:, None], np.asarray(pb, dtype=object)[None, :])
+    segs_a, owner_a = [], []
+    for ia, r in enumerate(pa):
+        cs = r.coords
+        for k in range(len(cs) - 1):
+            segs_a.append(((cs[k][0], cs[k][1]), (cs[k + 1][0], cs[k + 1][1])))
+            owner_a.append(ia)
+    segs_b, owner_b = [], []
+    for ib, r in enumerate(pb):
+        cs = r.coords
+        for k in range(len(cs) - 1):
+            segs_b.append(((cs[k][0], cs[k][1]), (cs[k + 1][0], cs[k + 1][1])))
+            owner_b.append(ib)
+    raw = _seg_seg_dist_matrix_np(np.asarray(segs_a, dtype=np.float64), np.asarray(segs_b, dtype=np.float64))
+    if len(segs_a) == na and len(segs_b) == nb:
+        return raw
+    out = np.full((na, nb), np.inf, dtype=np.float64)
+    oa = np.asarray(owner_a, dtype=np.int32)
+    ob = np.asarray(owner_b, dtype=np.int32)
+    for k_a in range(len(segs_a)):
+        ia = int(oa[k_a])
+        row = raw[k_a]
+        for k_b in range(len(segs_b)):
+            ib = int(ob[k_b])
+            v = row[k_b]
+            if v < out[ia, ib]:
+                out[ia, ib] = v
+    return out
 
 
 def _lines(geometry):
@@ -158,6 +330,10 @@ def _ownership_junctions(result, rings, neighbors, confirmed, shells, outer_band
         if len(stable) < 2:
             continue
         coordinates = list(ring.coords)[:-1]
+        ring_proj = _RingProjector(ring.coords)
+        vert_stations = ring_proj.project_xy(np.asarray(coordinates, dtype=np.float64)[:, :2]) if coordinates else np.empty(0, dtype=np.float64)
+        ring_inter_cache = {}
+        prepare(ring)
         for position, left in enumerate(stable):
             right = stable[(position + 1) % len(stable)]
             if left["oid"] == right["oid"]:
@@ -173,21 +349,38 @@ def _ownership_junctions(result, rings, neighbors, confirmed, shells, outer_band
                     "part": part, "ring": ring_index})
                 continue
             a, b = by_oid[oids[0]], by_oid[oids[1]]
-            candidates = [(Point(xy), index) for index, xy in enumerate(coordinates)]
-            for neighbor in (a, b):
-                candidates.extend((point, None) for point in
-                                  _contact_points(ring.intersection(neighbor["geometry"].boundary)))
+            ring_len = ring.length
             supported = []
-            for point, vertex_index in candidates:
-                distance = ring.project(point)
-                while distance < lo - 1e-9:
-                    distance += ring.length
-                if distance > hi + 1e-9:
-                    continue
-                supports = [point.distance(n["geometry"].boundary) for n in (a, b)]
-                if max(supports) <= max(2 * tolerance, 1e-8):
-                    supported.append((max(supports), abs(distance - (lo + hi) / 2),
-                                      vertex_index is None, point, vertex_index, supports))
+            # Fast station filtering on precomputed exterior vertices (O(N) NumPy mask, zero GEOS project)
+            if len(vert_stations):
+                d_v = vert_stations.copy()
+                wrap_m = d_v < lo - 1e-9
+                while np.any(wrap_m):
+                    d_v[wrap_m] += ring_len
+                    wrap_m = d_v < lo - 1e-9
+                in_win = np.flatnonzero(d_v <= hi + 1e-9)
+                for idx_v in in_win:
+                    pt_v = Point(coordinates[int(idx_v)])
+                    supports = [pt_v.distance(n["geometry"].boundary) for n in (a, b)]
+                    if max(supports) <= max(2 * tolerance, 1e-8):
+                        supported.append((max(supports), abs(float(d_v[int(idx_v)]) - (lo + hi) / 2),
+                                          False, pt_v, int(idx_v), supports))
+            for neighbor in (a, b):
+                noid = neighbor["oid"]
+                c_pts = ring_inter_cache.get(noid)
+                if c_pts is None:
+                    c_pts = _contact_points(ring.intersection(neighbor["geometry"].boundary))
+                    ring_inter_cache[noid] = c_pts
+                for point in c_pts:
+                    distance = ring_proj.project_one(float(point.x), float(point.y))
+                    while distance < lo - 1e-9:
+                        distance += ring_len
+                    if distance > hi + 1e-9:
+                        continue
+                    supports = [point.distance(n["geometry"].boundary) for n in (a, b)]
+                    if max(supports) <= max(2 * tolerance, 1e-8):
+                        supported.append((max(supports), abs(distance - (lo + hi) / 2),
+                                          True, point, None, supports))
             if not supported:
                 result["diagnostics"].append({"kind": "unsupported_junction",
                     "neighbor_oids": oids, "part": part, "ring": ring_index})
@@ -494,6 +687,8 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
     continuous_contacts=[]
     for part,polygon in enumerate(parts):
         ring=LineString(polygon.exterior.coords)
+        ring_proj=_RingProjector(ring.coords)
+        ring_len=ring.length
         source_vertices=[Point(xy) for xy in polygon.exterior.coords[:-1]]
         vertex_tree=STRtree(source_vertices)
         contacts={}
@@ -514,7 +709,7 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
             for line in _merged_lines(contact):
                 if line.is_ring:continue
                 for xy in (line.coords[0],line.coords[-1]):
-                    point=ring.interpolate(ring.project(Point(xy)))
+                    point=ring.interpolate(ring_proj.project_one(float(xy[0]),float(xy[1])))
                     vertex=source_vertices[int(vertex_tree.nearest(point))]
                     # Prefer an unchanged source vertex over a sub-centimetre
                     # overlay endpoint representing the same physical corner.
@@ -526,27 +721,28 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
                         if distance>epsilon:continue
                         old_vertex=source_vertices[int(vertex_tree.nearest(old))]
                         if vertex.distance(point)<1e-7 and old_vertex.distance(old)<1e-7:continue
-                        at=ring.project(old)
-                        delta=(ring.project(point)-at+ring.length/2)%ring.length-ring.length/2
-                        middle=ring.interpolate((at+delta/2)%ring.length)
+                        at=ring_proj.project_one(float(old.x),float(old.y))
+                        delta=(ring_proj.project_one(float(point.x),float(point.y))-at+ring_len/2)%ring_len-ring_len/2
+                        middle=ring.interpolate((at+delta/2)%ring_len)
                         # Overlay endpoints may leave a microscopic overlap as
                         # well as a gap. Preserve a genuinely short contact
                         # whose two ends lie between these roots, rather than
                         # mistaking a long neighbor's overlap for a third strip.
                         short_contact=any(piece.length<=abs(delta)+2e-7 and
                             piece.distance(middle)<1e-7 and all(
-                                min(abs(ring.project(Point(xy))-at),
-                                    ring.length-abs(ring.project(Point(xy))-at))<=abs(delta)+1e-7
+                                min(abs(ring_proj.project_one(float(xy[0]),float(xy[1]))-at),
+                                    ring_len-abs(ring_proj.project_one(float(xy[0]),float(xy[1]))-at))<=abs(delta)+1e-7
                                 for xy in (piece.coords[0],piece.coords[-1]))
                             for raw in raw_contacts.values() for piece in _merged_lines(raw))
                         if not short_contact:
                             duplicate=True;break
                     if not duplicate:anchors.append(point)
-        for anchor in anchors:
-            station=ring.project(anchor)
+        anchor_stations=[ring_proj.project_one(float(p.x),float(p.y)) for p in anchors]
+        for a_idx,anchor in enumerate(anchors):
+            station=anchor_stations[a_idx]
             probe=max(4*tolerance,.04)
-            distances=[min(abs(station-ring.project(p)),ring.length-abs(station-ring.project(p)))
-                       for p in anchors if p is not anchor]
+            distances=[min(abs(station-anchor_stations[j]),ring_len-abs(station-anchor_stations[j]))
+                       for j in range(len(anchors)) if j!=a_idx]
             if distances:probe=min(probe,min(distances)/3)
             def owner_at(distance):
                 point=ring.interpolate(distance%ring.length)
@@ -654,16 +850,24 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
     pools,source_by_record,bend_factories={},{},{}
     core=shells.buffer(-max(tolerance/5,1e-7))
     core_check=prep(core)
+    from rust_accel import HAS_RUST as _HAS_RUST, get_rust_geom as _get_rust_geom
+    core_rg=_get_rust_geom(core) if (_HAS_RUST and not core.is_empty) else None
     frame_check=prep(frame)
     outer_boundary=shells.boundary
     neighbor_tree=STRtree([n['geometry'] for n in neighbors])
     display_tree=STRtree(display_obstacles)
+    has_display_obs=bool(display_obstacles)
+    part_rings=[LineString(p.exterior.coords) for p in parts]
+    part_projs=[_RingProjector(r.coords) for r in part_rings]
+    all_roots_pts=[Point(rec['anchor']) for rec in records]
+    unit_approx=stub_length/12.0
     probe_sizes=np.asarray([len(group) for group in soft_label_regions])
     probe_groups=np.asarray([i for i,group in enumerate(soft_label_regions) for _ in group],dtype=int)
     probe_tree=STRtree([rectangle for group in soft_label_regions for rectangle in group])
     for index,record in enumerate(records):
         if record['status'].startswith('unresolved'):continue
-        anchor=Point(record['anchor'])
+        anchor=all_roots_pts[index]
+        ax,ay=float(record['anchor'][0]),float(record['anchor'][1])
         oids={oid for oid in record['neighbor_oids'] if oid is not None}
         sources=[s for s in originals if oids.issubset(set(s['neighbor_oids']))
                  and s['geometry'].distance(anchor)<=epsilon]
@@ -681,12 +885,13 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
             # The DISPLAY copy must still start at the exact retained J root.
             branch=LineString([record['anchor'],*branch.coords])
         at=branch.interpolate(min(branch.length*.45,stub_length/4))
-        preferred=atan2(at.y-anchor.y,at.x-anchor.x)
+        preferred=atan2(at.y-ay,at.x-ax)
         # Compute local outward normal on the exterior ring to prevent red-hugging rays.
         out_normal_angle=preferred
-        host_ring=LineString(parts[record['part']].exterior.coords) if record.get('part') is not None and record['part']<len(parts) else None
-        if host_ring is not None:
-            st=host_ring.project(anchor)
+        p_idx=record.get('part')
+        if p_idx is not None and p_idx<len(part_rings):
+            host_ring=part_rings[p_idx]
+            st=part_projs[p_idx].project_one(ax,ay)
             best_normal=None
             for scale_f in (.25,.6,1.0):
                 delta=min(max(stub_length*scale_f,epsilon*5),host_ring.length/12)
@@ -697,9 +902,9 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
                 if tlen<=1e-9:continue
                 nx,ny=ty/tlen,-tx/tlen
                 probe_d=min(max(epsilon*4,stub_length*.05),stub_length*.25)
-                if shells.covers(Point(anchor.x+nx*probe_d,anchor.y+ny*probe_d)):
+                if shells.covers(Point(ax+nx*probe_d,ay+ny*probe_d)):
                     nx,ny=-nx,-ny
-                if not shells.covers(Point(anchor.x+nx*probe_d,anchor.y+ny*probe_d)):
+                if not shells.covers(Point(ax+nx*probe_d,ay+ny*probe_d)):
                     best_normal=atan2(ny,nx)
                     break
             if best_normal is not None:
@@ -729,11 +934,23 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
         choices=[]
         root_zone=anchor.buffer(epsilon)
         local_boundary=outer_boundary.intersection(anchor.buffer(stub_length+epsilon))
+        local_boundary_ext=outer_boundary.intersection(anchor.buffer(stub_length*1.25+epsilon))
         local_boundary_outside=local_boundary.difference(root_zone)
         prepare(local_boundary_outside)
-        other_roots=[Point(other['anchor']) for other in records if other is not record]
-        root_gaps=[min(max(epsilon,stub_length*.015),anchor.distance(other)*.4) for other in other_roots]
-        nearby_roots=[(other,gap) for other,gap in zip(other_roots,root_gaps) if anchor.distance(other)<=stub_length+gap+1e-7]
+        prepare(local_boundary)
+        prepare(local_boundary_ext)
+        has_local_bnd_out=not local_boundary_outside.is_empty
+        has_local_bnd_ext=not local_boundary_ext.is_empty
+        other_roots=[pt for j_r,pt in enumerate(all_roots_pts) if j_r!=index]
+        nearby_roots_xy=[]
+        other_roots_close=[]
+        for other in other_roots:
+            d_o=hypot(float(other.x)-ax,float(other.y)-ay)
+            gap=min(max(epsilon,stub_length*.015),d_o*.4)
+            if d_o<=stub_length+gap+1e-7:
+                nearby_roots_xy.append((float(other.x),float(other.y),gap*gap))
+            if d_o<stub_length:
+                other_roots_close.append((float(other.x),float(other.y),d_o,1.0-d_o/stub_length))
         from cartographic_text import display_owner_identity
         raw_names={_owner(lookup[oid]) for oid in oids if _owner(lookup[oid])}
         same_names={display_owner_identity(name) for name in raw_names}
@@ -744,50 +961,74 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
         ]
         foreign_tree=STRtree(foreign_geoms) if foreign_geoms else None
         def clear_display(line,local_boundary_outside=local_boundary_outside,
-                          nearby_roots=nearby_roots,foreign_geoms=foreign_geoms,foreign_tree=foreign_tree):
-            if len(display_tree.query(line,predicate='intersects')):return False
+                          _has_lbo=has_local_bnd_out,_nearby=nearby_roots_xy,
+                          foreign_geoms=foreign_geoms,foreign_tree=foreign_tree,
+                          _has_dobs=has_display_obs):
+            if _has_dobs and len(display_tree.query(line,predicate='intersects')):return False
             if not frame_check.covers(line):return False
-            if core_check.intersects(line) and line.intersection(core).length>1e-7:return False
-            if not local_boundary_outside.is_empty and local_boundary_outside.intersects(line):return False
-            for other,gap in nearby_roots:
-                if line.distance(other)<gap:return False
+            if _has_lbo and local_boundary_outside.intersects(line):return False
+            cs=list(line.coords)
+            if _nearby:
+                for ox,oy,g2 in _nearby:
+                    if _line_close_to_point_py(cs,ox,oy,g2):return False
+            if core_rg is not None:
+                for i_seg in range(len(cs)-1):
+                    p0,p1=cs[i_seg],cs[i_seg+1]
+                    if not core_rg.seg_clear(p0[0],p0[1],p1[0],p1[1],1e-7):return False
+            elif core_check.intersects(line) and line.intersection(core).length>1e-7:return False
             if foreign_tree is not None:
                 for idx in foreign_tree.query(line,predicate='intersects'):
                     if line.relate_pattern(foreign_geoms[int(idx)],'T********'):return False
             return True
         def direction_cost(line,offset,bend=0,local_boundary=local_boundary,
-                           target_angle=target_angle,out_normal_angle=out_normal_angle,override=override):
+                           _lbe=local_boundary_ext,_has_lbe=has_local_bnd_ext,
+                           target_angle=target_angle,out_normal_angle=out_normal_angle,
+                           override=override,_close=other_roots_close,_eps=epsilon):
             # A mathematically external stroke may still visually trace the
             # red edge. Penalize poor separation before preserving source angle.
-            gaps=[local_boundary.distance(line.interpolate(f,normalized=True))/stub_length for f in (.25,.5)]
-            penalty=120*max(0,.0625-gaps[0])/.0625+90*max(0,1/12-gaps[1])/(1/12)
+            cs=line.coords
+            n_cs=len(cs)
+            c0,c1=cs[0],cs[-1]
+            if n_cs==2:
+                dx_c,dy_c=c1[0]-c0[0],c1[1]-c0[1]
+                c_len=hypot(dx_c,dy_c)
+                g0=local_boundary.distance(Point(c0[0]+dx_c*.25,c0[1]+dy_c*.25))/stub_length
+                g1=local_boundary.distance(Point(c0[0]+dx_c*.5,c0[1]+dy_c*.5))/stub_length
+                tail_xy=(c0[0]+dx_c*.9,c0[1]+dy_c*.9)
+            else:
+                c_len=line.length
+                g0=local_boundary.distance(line.interpolate(.25,normalized=True))/stub_length
+                g1=local_boundary.distance(line.interpolate(.5,normalized=True))/stub_length
+                tp=line.interpolate(.9,normalized=True)
+                tail_xy=(tp.x,tp.y)
+            penalty=120*max(0,.0625-g0)/.0625+90*max(0,1/12-g1)/(1/12)
             # Evaluate overall chord angle against ideal outward normal and target angle.
-            chord_ang=atan2(line.coords[-1][1]-line.coords[0][1],line.coords[-1][0]-line.coords[0][0])
+            chord_ang=atan2(c1[1]-c0[1],c1[0]-c0[0])
             ang_to_target=_ang_diff_deg(chord_ang,target_angle)
             ang_to_normal=_ang_diff_deg(chord_ang,out_normal_angle)
             # Strongly penalize rays tilting within <50 deg of the red edge (>40 deg from normal).
             normal_weight=0.5 if override is not None else 3.0
             penalty+=normal_weight*max(0.0,ang_to_normal-40.0)
             # Prefer clean straight 2-point rays over jagged multi-vertex polylines when both are legal.
-            if len(line.coords)>2 and bend==0:
+            if n_cs>2 and bend==0:
                 penalty+=28.0
             # Strongly discourage sharp ~90 degree hooks that create triangular overlaps.
             if bend>=75:
                 penalty+=180.0
             if override is not None and override.get('prefer_length_mm') is not None:
-                pref_len=float(override['prefer_length_mm'])*(stub_length/12.0)
-                penalty+=15.0*abs(line.length-pref_len)/max(stub_length/12.0,1e-6)
+                pref_len=float(override['prefer_length_mm'])*unit_approx
+                penalty+=15.0*abs(c_len-pref_len)/max(unit_approx,1e-6)
             # Prefer a stroke opening into clear outside space over a legal
             # but inward-looking ray that visually hugs another red segment.
             if display_obstacles:
-                tail_gap=outer_boundary.distance(line.interpolate(.9,normalized=True))/stub_length
+                tail_gap=(_lbe.distance(Point(tail_xy[0],tail_xy[1]))/stub_length) if _has_lbe else 1.0
                 penalty+=160*max(0,.2-tail_gap)/.2
-                for other in other_roots:
-                    distance=anchor.distance(other)
-                    if distance>=stub_length:continue
-                    tip=Point(line.coords[-1])
-                    gain=(tip.distance(other)-distance)/max(line.length,epsilon)
-                    penalty+=60*max(0,.35-gain)*(1-distance/stub_length)
+                inv_l=1.0/max(c_len,_eps)
+                t_x,t_y=c1[0],c1[1]
+                for ox,oy,d_o,w_o in _close:
+                    gain=(hypot(t_x-ox,t_y-oy)-d_o)*inv_l
+                    if gain<0.35:
+                        penalty+=60.0*(0.35-gain)*w_o
             if len(probe_groups):
                 hits=probe_tree.query(line.buffer(soft_clearance),predicate='intersects')
                 counts=np.bincount(probe_groups[hits],minlength=len(probe_sizes))
@@ -800,43 +1041,58 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
                 measured=substring(branch,0,min(length,branch.length))
                 if measured.is_simple and clear_display(measured):
                     choices.append((direction_cost(measured,0),measured))
-        angle_step=1 if display_obstacles or any(anchor.distance(other)<stub_length/4 for other in other_roots) else 5
+        angle_step=1 if display_obstacles or any(d_o<stub_length/4 for _,_,d_o,_ in other_roots_close) else 5
         # Generate straight rays at both stub_length and minimum_stub_length BEFORE bend_choices
         # so tight adjacent roots never get forced into 90-degree elbow hooks prematurely.
-        close_root=any(anchor.distance(other)<stub_length for other in other_roots)
+        close_root=bool(other_roots_close)
         ray_lengths=[stub_length]
         if minimum_stub_length is not None and minimum_stub_length<stub_length and close_root:
             ray_lengths.append(minimum_stub_length)
         if override is not None and override.get('prefer_length_mm') is not None:
-            olen=float(override['prefer_length_mm'])*(stub_length/12.0)
+            olen=float(override['prefer_length_mm'])*unit_approx
             if olen not in ray_lengths and (minimum_stub_length is None or olen>=minimum_stub_length-1e-7):
                 ray_lengths.append(olen)
         for ray_len in dict.fromkeys(ray_lengths):
             for offset in (0,*[sign*angle for angle in range(angle_step,181,angle_step) for sign in (1,-1)]):
                 angle=preferred+radians(offset)
-                ray=LineString([record['anchor'],(anchor.x+cos(angle)*ray_len,anchor.y+sin(angle)*ray_len)])
+                ray=LineString([record['anchor'],(ax+cos(angle)*ray_len,ay+sin(angle)*ray_len)])
                 if not clear_display(ray):continue
                 choices.append((direction_cost(ray,offset),ray))
         if not choices and angle_step>1:
             for offset in (sign*angle for angle in range(1,180) if angle%angle_step for sign in (1,-1)):
                 angle=preferred+radians(offset)
-                ray=LineString([record['anchor'],(anchor.x+cos(angle)*stub_length,anchor.y+sin(angle)*stub_length)])
+                ray=LineString([record['anchor'],(ax+cos(angle)*stub_length,ay+sin(angle)*stub_length)])
                 if clear_display(ray):choices.append((direction_cost(ray,offset),ray))
-        def bend_choices(length,step=5,anchor=anchor,other_roots=other_roots,clear_display=clear_display,
-                         preferred=preferred,record=record,direction_cost=direction_cost,choices=choices):
+        _first_seg_cache={}
+        _seen_first={'seen':False}
+        def bend_choices(length,step=5,anchor=anchor,_ax=ax,_ay=ay,other_roots=other_roots,clear_display=clear_display,
+                         preferred=preferred,record=record,direction_cost=direction_cost,_has_choices=bool(choices),
+                         _fcache=_first_seg_cache,_seen=_seen_first):
             bent=[]
             early=min((anchor.distance(other)/(4*length) for other in other_roots),default=1/24)
             fractions=tuple(dict.fromkeys((min(1/24,early/2),min(1/24,early),1/24,1/12,1/6,.25,.5,.75)))
-            turns=(30,-30,45,-45,60,-60) if choices else (30,-30,45,-45,60,-60,90,-90)
+            turns=(30,-30,45,-45,60,-60) if _has_choices else (30,-30,45,-45,60,-60,90,-90)
+            offsets=(0,*[sign*angle for angle in range(step,181,step) for sign in (1,-1)])
             for fraction in fractions:
-                for offset in (0,*[sign*angle for angle in range(step,181,step) for sign in (1,-1)]):
+                l_first=length*fraction
+                l_rest=length*(1-fraction)
+                for offset in offsets:
+                    ck=(round(l_first,3),offset,preferred)
+                    hit_f=_fcache.get(ck)
                     angle=preferred+radians(offset)
-                    bend=(anchor.x+cos(angle)*length*fraction,anchor.y+sin(angle)*length*fraction)
-                    first=LineString([record['anchor'],bend])
-                    if not clear_display(first):continue
+                    if hit_f is not None:
+                        ok_f,bend=hit_f
+                        if not ok_f:continue
+                    else:
+                        bend=(_ax+cos(angle)*l_first,_ay+sin(angle)*l_first)
+                        first=LineString([record['anchor'],bend])
+                        ok_f=bool(clear_display(first))
+                        _fcache[ck]=(ok_f,bend)
+                        if not ok_f:continue
+                    _seen['seen']=True
                     for turn in turns:
-                        end=(bend[0]+cos(angle+radians(turn))*length*(1-fraction),
-                             bend[1]+sin(angle+radians(turn))*length*(1-fraction))
+                        ang_t=angle+radians(turn)
+                        end=(bend[0]+cos(ang_t)*l_rest,bend[1]+sin(ang_t)*l_rest)
                         line=LineString([record['anchor'],bend,end])
                         if clear_display(line):bent.append((direction_cost(line,offset,abs(turn)),line))
             return bent
@@ -845,37 +1101,37 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
         if not choices:
             choices.extend(bend_choices(stub_length))
         if minimum_stub_length is not None and minimum_stub_length<stub_length and (
-                not choices or any(anchor.distance(other)<stub_length for other in other_roots)):
-            # A long ray can be legal alone but block another retained root.
-            # Prefixes of its cheapest directions do not cover the directions
-            # that are legal only at the prescribed minimum display length.
+                not choices or close_root):
             lengths=([minimum_stub_length] if choices else sorted({minimum_stub_length,max(minimum_stub_length,stub_length*5/6),
                 max(minimum_stub_length,stub_length*2/3),*[stub_length*mm/12 for mm in (6,5,4,3,2,1)
                     if minimum_stub_length<stub_length*mm/12<stub_length]},reverse=True))
             for length in lengths:
                 for offset in (0,*[sign*angle for angle in range(angle_step,181,angle_step) for sign in (1,-1)]):
                     angle=preferred+radians(offset)
-                    ray=LineString([record['anchor'],(anchor.x+cos(angle)*length,anchor.y+sin(angle)*length)])
+                    ray=LineString([record['anchor'],(ax+cos(angle)*length,ay+sin(angle)*length)])
                     if clear_display(ray):choices.append((direction_cost(ray,offset),ray))
-                if not choices:
+                if not choices and _seen_first['seen']:
                     choices.extend(bend_choices(length))
-                if not choices:choices.extend(bend_choices(length,1))
+                if not choices and _seen_first['seen']:
+                    choices.extend(bend_choices(length,1))
                 if choices:break
         if not choices:
             record['status']='unresolved_no_independent_outward_display_stub'
             continue
-        pools[index]=[ray for _,ray in sorted(choices,key=lambda option:option[0])]
+        choices.sort(key=lambda option:option[0])
+        pools[index]=[ray for _,ray in choices]
         bend_factories[index]=bend_choices
         source_by_record[index]=source['geometry']
+    full_pools=dict(pools)
+    pools={idx_p:_prune_pool_diverse(rays,records[idx_p]['anchor'],cap=96) for idx_p,rays in pools.items()}
     separation=max(tolerance,stub_length*.015)
     compatible={}
     def compatible_choices(first,second):
         key=min(first,second),max(first,second)
         if key not in compatible:
             a,b=key
-            gap=min(separation,Point(records[a]['anchor']).distance(Point(records[b]['anchor']))*.4)
-            compatible[key]=shapely.distance(np.asarray(pools[a],dtype=object)[:,None],
-                np.asarray(pools[b],dtype=object)[None,:])>=max(gap,1e-8)
+            gap=min(separation,all_roots_pts[a].distance(all_roots_pts[b])*.4)
+            compatible[key]=_pool_dist_matrix(pools[a],pools[b])>=max(gap,1e-8)
         return compatible[key] if first<second else compatible[key].T
     # Include later bent candidates when constructing the conflict graph.
     envelopes={i:Point(records[i]['anchor']).buffer(stub_length+separation) for i in pools}
@@ -922,14 +1178,26 @@ def complete_boundary_transitions(result, main, neighbors, frame, stub_length, t
             chosen=_consistent_separator_assignment(component,{i:len(pools[i]) for i in component},graph,
                 compatible_choices,[2000])
         if chosen is None:
-            # Most parcels need only straight/source-supported candidates.
-            # Generate the expensive turns only for a component that actually
-            # failed the joint straight and minimum-length searches.
+            # Expand back to full unpruned straight pools before expensive bends
+            expanded_any=False
+            for index in component:
+                if len(full_pools[index])>len(pools[index]):
+                    pools[index]=list(full_pools[index])
+                    expanded_any=True
+            if expanded_any:
+                for key in list(compatible):
+                    if set(key)&component:del compatible[key]
+                chosen=_consistent_separator_assignment(component,{i:len(pools[i]) for i in component},graph,
+                    compatible_choices,[2000])
+        if chosen is None:
+            # Generate the expensive bends only for a component that actually
+            # failed the joint straight and minimum-length searches (bounded for giant parcels).
             for index in component:
                 added=[]
                 for length in dict.fromkeys((stub_length,minimum_stub_length or stub_length)):
                     added.extend(bend_factories[index](length))
-                pools[index].extend(ray for _,ray in sorted(added,key=lambda option:option[0]))
+                added.sort(key=lambda option:option[0])
+                pools[index]=_prune_pool_diverse(pools[index]+[ray for _,ray in added[:64]],records[index]['anchor'],cap=128)
             for key in list(compatible):
                 if set(key)&component:del compatible[key]
             chosen=_consistent_separator_assignment(component,{i:len(pools[i]) for i in component},graph,

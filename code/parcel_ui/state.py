@@ -147,6 +147,7 @@ class JobForm:
     adaptive_max_area_err_pct: str = '1.5'
     scale_margin_factor: str = '1.0'
     j1_anchor_source: str = ''
+    j_font_mode: str = 'auto'
     point_label_density_mode: str = 'all'
     dense_j_min_dist_mm: str = '4.6'
     # 模块 3：邻宗摆正、防刷屏去重、四至与红线
@@ -469,6 +470,8 @@ class JobForm:
         if self.thinning_mode == 'adaptive':
             draw_opts['adaptive_max_pts'] = self.adaptive_max_pts_value()
             draw_opts['adaptive_max_area_err_pct'] = self.adaptive_max_area_err_value()
+        if self.j_font_mode == 'manual':
+            draw_opts['j_font_mode'] = 'manual'
         if self.point_label_density_mode != 'all':
             draw_opts['point_label_density_mode'] = self.point_label_density_mode
             draw_opts['dense_j_min_dist_mm'] = self.dense_j_min_dist_value()
@@ -636,6 +639,8 @@ class JobForm:
                 form.adaptive_max_pts = _plain_number(draw_opts['adaptive_max_pts'])
             if 'adaptive_max_area_err_pct' in draw_opts:
                 form.adaptive_max_area_err_pct = _plain_number(draw_opts['adaptive_max_area_err_pct'])
+            if draw_opts.get('j_font_mode') in ('auto', 'manual'):
+                form.j_font_mode = draw_opts['j_font_mode']
             if draw_opts.get('point_label_density_mode') in ('all', 'thin_dense'):
                 form.point_label_density_mode = draw_opts['point_label_density_mode']
             if 'dense_j_min_dist_mm' in draw_opts:

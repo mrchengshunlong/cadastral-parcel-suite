@@ -151,7 +151,8 @@ def _request_blocks_obstacle(leader, anchor, obstacle, index, request, clearance
     own_covered = own_covered or {}
     if index in request.departure_obstacles or index in request.crossing_obstacles:
         if index in request.crossing_obstacles and (request.crossing_geometry is None or
-                leader.intersection(request.crossing_geometry).length > 1e-7):
+                (leader.intersects(request.crossing_geometry) and
+                 leader.intersection(request.crossing_geometry).length > 1e-7)):
             return True
         remaining = (_departure_remainder(leader, anchor, request.departure_zone)
                      if departure_remainder is _UNSET else departure_remainder)
@@ -160,6 +161,8 @@ def _request_blocks_obstacle(leader, anchor, obstacle, index, request, clearance
         if remaining.is_empty:
             return False
         if index in request.crossing_obstacles:
+            if not remaining.intersects(obstacle):
+                return False
             contact = remaining.intersection(obstacle)
             pieces = list(contact.geoms) if hasattr(contact, 'geoms') else [contact]
             return any(piece.length > request.crossing_limit for piece in pieces)
@@ -526,10 +529,21 @@ def _unled_candidates(request, obstacle_tree, bounds, clearance, peer_anchors, o
         3*request.max_distance+request.width+request.height)) if (polygon is not None and association is not None and not (HAS_RUST and obstacle_context is not None)) else None)
     if obstacle_context is not None and HAS_RUST:
         rust_scene = obstacle_context.get_rust_scene()
+        deferred_assoc = False
         fast_rows = unled_candidates_fast(
             request, rust_scene, bounds, clearance, association,
             candidate_limit=candidate_limit, include_peripheral_ring=True,
         )
+        if fast_rows is None and association is not None:
+            # Association contains MultiLineString / GeometryCollection (e.g. fragmented reservoir contacts):
+            # still run Rust to filter bounds, region, peripheral_ring and ALL obstacles in <1ms,
+            # then apply exact association checks in Python ONLY on geometry-clear candidates.
+            fast_rows = unled_candidates_fast(
+                request, rust_scene, bounds, clearance, None,
+                candidate_limit=0, include_peripheral_ring=True,
+            )
+            if fast_rows is not None:
+                deferred_assoc = True
         if fast_rows is not None:
             if not fast_rows:
                 return
@@ -537,6 +551,91 @@ def _unled_candidates(request, obstacle_tree, bounds, clearance, peer_anchors, o
             for geometry in (bounds, region):
                 if geometry is not None:
                     shapely.prepare(geometry)
+
+            if deferred_assoc and association is not None:
+                own_d, peers_d, margin_d = association
+                peer_bounds_d = tuple(p.bounds for p in peers_d)
+                key_d = request.key
+                text_d = request.text
+                h_d = request.height
+                w_d = request.width
+                dep_z_d = request.departure_zone
+                emitted_d = 0
+                _new_pl_d = object.__new__
+                if visibility_polygon is None and polygon is not None:
+                    visibility_polygon = polygon.intersection(Point(request.anchor).buffer(
+                        3 * request.max_distance + request.width + request.height))
+                # Process Rust-cleared rows in chunks of 256, stopping as soon as candidate_limit is met.
+                for off in range(0, len(fast_rows), 256):
+                    batch = fast_rows[off:off + 256]
+                    nb = len(batch)
+                    xs_b = np.fromiter((r[1] for r in batch), dtype=np.float64, count=nb)
+                    ys_b = np.fromiter((r[2] for r in batch), dtype=np.float64, count=nb)
+                    rects_b = shapely.box(xs_b - hw, ys_b - hh, xs_b + hw, ys_b + hh)
+                    ok_b = np.ones(nb, dtype=bool)
+                    m_flags = [i for i, r in enumerate(batch) if r[4]]
+                    if m_flags:
+                        mi = np.asarray(m_flags, dtype=np.intp)
+                        mr = rects_b[mi]
+                        mok = shapely.covers(bounds, mr)
+                        if region is not None:
+                            mok &= shapely.covers(region, mr)
+                        ok_b[mi] = mok
+                    el_b = np.flatnonzero(ok_b)
+                    if not len(el_b):
+                        continue
+                    er_b = rects_b[el_b]
+                    gap_b = shapely.distance(er_b, own_d)
+                    assoc_b = gap_b <= request.no_leader_distance
+                    if np.any(assoc_b):
+                        ex_b = xs_b[el_b]
+                        ey_b = ys_b[el_b]
+                        sub_b = np.flatnonzero(assoc_b)
+                        for p_idx, other_p in enumerate(peers_d):
+                            if not len(sub_b):
+                                break
+                            px0, py0, px1, py1 = peer_bounds_d[p_idx]
+                            sx = ex_b[sub_b]
+                            sy = ey_b[sub_b]
+                            max_need = float(np.max(gap_b[sub_b])) + margin_d
+                            dx_lo = np.maximum(0.0, np.maximum(px0 - (sx + hw), (sx - hw) - px1))
+                            dy_lo = np.maximum(0.0, np.maximum(py0 - (sy + hh), (sy - hh) - py1))
+                            near_sub = np.flatnonzero((dx_lo * dx_lo + dy_lo * dy_lo) <= max_need * max_need + 1e-12)
+                            if not len(near_sub):
+                                continue
+                            chk = sub_b[near_sub]
+                            pd = shapely.distance(er_b[chk], other_p)
+                            fail = chk[(gap_b[chk] + margin_d) >= pd]
+                            if len(fail):
+                                assoc_b[fail] = False
+                                sub_b = np.flatnonzero(assoc_b)
+                    tied_b = np.flatnonzero(~assoc_b & (gap_b <= request.no_leader_distance))
+                    if len(tied_b):
+                        assoc_b[tied_b] |= _center_j_association(er_b[tied_b], request, own_d, peers_d, margin_d, visibility_polygon)
+                    for pos in np.flatnonzero(assoc_b):
+                        ri = int(el_b[pos])
+                        dist_val = batch[ri][0]
+                        cx = float(xs_b[ri])
+                        cy = float(ys_b[ri])
+                        pl = _new_pl_d(PlacedLabel)
+                        pl.key = key_d
+                        pl.text = text_d
+                        pl.center = (cx, cy)
+                        pl.height = h_d
+                        pl.width = w_d
+                        pl.rotation = 0
+                        pl.box = rects_b[ri]
+                        pl.leader = None
+                        pl.distance = dist_val
+                        pl.departure_zone = dep_z_d
+                        pl.leader_tail = None
+                        pl.box_bounds = (cx - hw, cy - hh, cx + hw, cy + hh)
+                        pl.leader_bounds = None
+                        yield pl
+                        emitted_d += 1
+                        if candidate_limit and emitted_d >= candidate_limit:
+                            return
+                return
 
             # Hoist tie-break state ONCE per request (eliminates 40,000+ per-candidate overhead)
             tie_ready = False
@@ -688,6 +787,10 @@ def _unled_candidates(request, obstacle_tree, bounds, clearance, peer_anchors, o
     for geometry in (bounds, region, polygon):
         if geometry is not None:
             shapely.prepare(geometry)
+    peer_bounds = None
+    if association is not None:
+        _, _peers_init, _ = association
+        peer_bounds = tuple(p.bounds for p in _peers_init)
     while chunk := list(islice(centers, 256)):
         xy = np.asarray([center for _, center in chunk])
         rectangles = shapely.box(xy[:, 0]-request.width/2, xy[:, 1]-request.height/2,
@@ -697,27 +800,50 @@ def _unled_candidates(request, obstacle_tree, bounds, clearance, peer_anchors, o
             valid &= shapely.covers(region, rectangles)
         if polygon is not None:
             valid &= ~shapely.intersects(polygon, rectangles)
-        if association is not None:
-            own, peers, margin = association
-            eligible = np.flatnonzero(valid)
-            gap = shapely.distance(rectangles[eligible], own)
-            associated = gap <= request.no_leader_distance
-            for other in peers:
-                associated &= gap + margin < shapely.distance(rectangles[eligible], other)
-            tied=np.flatnonzero(~associated & (gap<=request.no_leader_distance))
-            if len(tied):
-                associated[tied] |= _center_j_association(rectangles[eligible[tied]],request,own,peers,margin,visibility_polygon)
-            valid[eligible] &= associated
         eligible = np.flatnonzero(valid)
+        if not len(eligible):
+            continue
+        # Run prepared STRtree obstacle filtering BEFORE costly MultiLineString/GC association distance checks.
         contacts = obstacle_tree.query(rectangles[eligible])
         if contacts.size:
-            # Prepare the complex, reused obstacles instead of each tiny box.
-            # STRtree's built-in predicate prepares the query box, so a long
-            # parcel boundary would otherwise be scanned again for every box.
             geometries = obstacle_tree.geometries
             shapely.prepare(geometries[np.unique(contacts[1])])
             hits = shapely.intersects(geometries[contacts[1]], rectangles[eligible[contacts[0]]])
             valid[eligible[contacts[0][hits]]] = False
+            eligible = np.flatnonzero(valid)
+            if not len(eligible):
+                continue
+        if association is not None:
+            own, peers, margin = association
+            el_rects = rectangles[eligible]
+            gap = shapely.distance(el_rects, own)
+            associated = gap <= request.no_leader_distance
+            if np.any(associated):
+                el_xy = xy[eligible]
+                hw_a = request.width * 0.5
+                hh_a = request.height * 0.5
+                sub = np.flatnonzero(associated)
+                for p_idx, other in enumerate(peers):
+                    if not len(sub):
+                        break
+                    px0, py0, px1, py1 = peer_bounds[p_idx]
+                    sub_xy = el_xy[sub]
+                    max_need = float(np.max(gap[sub])) + margin
+                    dx_lo = np.maximum(0.0, np.maximum(px0 - (sub_xy[:, 0] + hw_a), (sub_xy[:, 0] - hw_a) - px1))
+                    dy_lo = np.maximum(0.0, np.maximum(py0 - (sub_xy[:, 1] + hh_a), (sub_xy[:, 1] - hh_a) - py1))
+                    near_sub = np.flatnonzero((dx_lo * dx_lo + dy_lo * dy_lo) <= max_need * max_need + 1e-12)
+                    if not len(near_sub):
+                        continue
+                    chk = sub[near_sub]
+                    pd = shapely.distance(el_rects[chk], other)
+                    fail = chk[(gap[chk] + margin) >= pd]
+                    if len(fail):
+                        associated[fail] = False
+                        sub = np.flatnonzero(associated)
+            tied = np.flatnonzero(~associated & (gap <= request.no_leader_distance))
+            if len(tied):
+                associated[tied] |= _center_j_association(el_rects[tied], request, own, peers, margin, visibility_polygon)
+            valid[eligible] &= associated
         for index in np.flatnonzero(valid):
             distance, center = chunk[index]
             yield PlacedLabel(request.key, request.text, center, request.height, request.width,

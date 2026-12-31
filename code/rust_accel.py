@@ -24,6 +24,14 @@ _IS_RING_CACHE = {}
 _PREF_VALID_CACHE = {}
 _PREF_LIST_CACHE = {}
 _MAPPING_CACHE = {}
+_SIMPLIFY_CACHE = {}
+_EXTRA_CACHE_CLEARERS = []
+
+
+def register_cache_clearer(fn):
+    """Register a module-level transient cache clearer called after each parcel."""
+    if fn not in _EXTRA_CACHE_CLEARERS:
+        _EXTRA_CACHE_CLEARERS.append(fn)
 
 
 def clear_transient_caches():
@@ -32,6 +40,12 @@ def clear_transient_caches():
     _PREF_VALID_CACHE.clear()
     _PREF_LIST_CACHE.clear()
     _MAPPING_CACHE.clear()
+    _SIMPLIFY_CACHE.clear()
+    for fn in _EXTRA_CACHE_CLEARERS:
+        try:
+            fn()
+        except Exception:
+            pass
     if len(_POINT_ID_RG_CACHE) > 8192:
         _POINT_ID_RG_CACHE.clear()
     if len(_POINT_RG_CACHE) > 8192:
@@ -158,6 +172,21 @@ def ring_to_poly_cached(ring):
         _RING_POLY_CACHE.clear()
     _RING_POLY_CACHE[k] = (ring, poly)
     return poly
+
+
+def simplify_cached(geom, tol):
+    """Cache topology-preserving simplified proxy geometry keyed by (id, tol)."""
+    if geom is None or tol <= 0:
+        return geom
+    k = (id(geom), round(float(tol), 4))
+    hit = _SIMPLIFY_CACHE.get(k)
+    if hit is not None and hit[0] is geom:
+        return hit[1]
+    res = geom.simplify(float(tol), preserve_topology=True)
+    if len(_SIMPLIFY_CACHE) > 2048:
+        _SIMPLIFY_CACHE.clear()
+    _SIMPLIFY_CACHE[k] = (geom, res)
+    return res
 
 
 def buffer_cached(geom, dist, quad_segs=4):

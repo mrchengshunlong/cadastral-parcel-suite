@@ -155,7 +155,7 @@ def read_reference_points(path):
 
 
 def make_control_points(geometry, tolerance, locked_by_ring=None, prefix="J", start_policy='northwest',
-                        preserve_turns=False, turn_threshold=60):
+                        preserve_turns=False, turn_threshold=60, include_report=True):
     points, reports = [], []
     selected_rings = {}
     number = 1
@@ -168,23 +168,25 @@ def make_control_points(geometry, tolerance, locked_by_ring=None, prefix="J", st
         locked = junctions | set(turns)
         indices = select_control_vertices(coords, tolerance, start=start, locked=locked)
         selected_rings.setdefault(part, {})[ring] = [coords[index] for index in indices]
-        reports.append({"part": part, "role": role, "ring": ring,
-                        "locked_vertex_indices": sorted(locked), 'junction_indices': sorted(junctions),
-                        'significant_turns': turns, 'start_index': start, 'start_reason': start_reason,
-                        **compute_thinning_report(coords, indices)})
+        if include_report:
+            reports.append({"part": part, "role": role, "ring": ring,
+                            "locked_vertex_indices": sorted(locked), 'junction_indices': sorted(junctions),
+                            'significant_turns': turns, 'start_index': start, 'start_reason': start_reason,
+                            **compute_thinning_report(coords, indices)})
         for index in indices:
             points.append({"name": "%s%d" % (prefix, number), "xy": coords[index], "source": "trial_thinning",
                            "part": part, "role": role, "ring": ring, "vertex_index": index,
                            'retention_reason': ('junction' if index in junctions else 'significant_turn' if index in turns
                                                 else start_reason if index == start else 'curve_control')})
             number += 1
-    candidate_parts = [Polygon(rings[0], [rings[i] for i in sorted(rings) if i])
-                       for rings in selected_rings.values()]
-    candidate = candidate_parts[0] if len(candidate_parts) == 1 else MultiPolygon(candidate_parts)
-    for report in reports:
-        report["combined_candidate_valid"] = bool(candidate.is_valid)
-        report["combined_candidate_validity_reason"] = explain_validity(candidate)
-        report["combined_check_scope"] = "candidate chords only; exported source boundary is unchanged"
+    if include_report:
+        candidate_parts = [Polygon(rings[0], [rings[i] for i in sorted(rings) if i])
+                           for rings in selected_rings.values()]
+        candidate = candidate_parts[0] if len(candidate_parts) == 1 else MultiPolygon(candidate_parts)
+        for report in reports:
+            report["combined_candidate_valid"] = bool(candidate.is_valid)
+            report["combined_candidate_validity_reason"] = explain_validity(candidate)
+            report["combined_check_scope"] = "candidate chords only; exported source boundary is unchanged"
     return points, reports
 
 
@@ -613,6 +615,7 @@ def audit_placements(placed, obstacles, bounds, clearance, requests):
     obs_bufs = [buffer_cached(g, clearance, 16) if clearance else g for g in obstacles]
     obs_tree = _STRtree(obs_bufs) if obs_bufs else None
     _prepare(bounds)
+    prepared_regions = set()
     result = {"text_obstacle_collisions": 0, "text_text_collisions": 0,
               "text_leader_collisions": 0, "leader_leader_collisions": 0,
               "out_of_frame": 0, "leader_obstacle_collisions": 0, "outside_allowed_region": 0,
@@ -642,7 +645,10 @@ def audit_placements(placed, obstacles, bounds, clearance, requests):
         result["leader_obstacle_collisions"] += int(request_leader_obstacle_conflicts(
             label.leader, request, obstacles, clearance))
         if request.allowed_region is not None:
-            _prepare(request.allowed_region)
+            rid = id(request.allowed_region)
+            if rid not in prepared_regions:
+                _prepare(request.allowed_region)
+                prepared_regions.add(rid)
             result["outside_allowed_region"] += int(not request.allowed_region.covers(label.box))
     c2 = clearance * clearance
     for i, a in enumerate(placed):
@@ -798,28 +804,57 @@ def owner_separator_departures(anchor, context_lines, context_sources):
 def choose_owner_anchor(candidates, preferred, points, contacts, circles, radius, clearance, used_names,
                         circle_blockers, direction=None, radii=None):
     """Attach to a specific observed point circle when circles cover the contact."""
-    def gap(location, excluded=None):
-        return min((location.distance(Point(p['xy'])) - (radii or {}).get(p['name'], radius)
-                    for p in points if p['name'] != excluded), default=radius + clearance + 1)
+    import numpy as np
     free = unary_union(contacts).difference(circle_blockers)
     pieces = sorted(line_parts(free), key=lambda line: line.length, reverse=True)[:16]
     if pieces:
         candidates = [line.interpolate(fraction, normalized=True) for line in pieces
                       for fraction in ((.05, .25, .5, .75, .95) if direction else (.25, .5, .75))]
-    def preference(p):
+    n_pts = len(points)
+    if n_pts > 0:
+        pts_xy = np.asarray([p['xy'][:2] for p in points], dtype=np.float64)
+        pts_r = np.asarray([(radii or {}).get(p['name'], radius) for p in points], dtype=np.float64)
+        c_xy = np.asarray([(float(p.x), float(p.y)) for p in candidates], dtype=np.float64)
+        c_gaps = (np.hypot(c_xy[:, 0:1] - pts_xy[None, :, 0], c_xy[:, 1:2] - pts_xy[None, :, 1]) - pts_r[None, :]).min(axis=1)
+    else:
+        pts_xy = np.empty((0, 2), dtype=np.float64)
+        pts_r = np.empty(0, dtype=np.float64)
+        c_gaps = np.full(len(candidates), radius + clearance + 1.0, dtype=np.float64)
+    px_pref, py_pref = float(preferred.x), float(preferred.y)
+    cap_g = 2.0 * radius + clearance
+    best_i = 0
+    best_score = -1e30
+    for i, p in enumerate(candidates):
+        g = float(c_gaps[i])
         if direction:
-            axis = {'east': p.x, 'west': -p.x, 'north': p.y, 'south': -p.y}[direction]
-            return axis + .1 * min(gap(p), 2 * radius + clearance)
-        return gap(p) - .02 * p.distance(preferred)
-    anchor = max(candidates, key=preference)
-    if gap(anchor) <= clearance:
-        supported = [p for p in points if p["name"] not in used_names
-                     and any(line.distance(Point(p["xy"])) <= .001 for line in contacts)
-                     and gap(Point(p["xy"]), p["name"]) > clearance]
+            axis = p.x if direction == 'east' else (-p.x if direction == 'west' else (p.y if direction == 'north' else -p.y))
+            sc = axis + 0.1 * min(g, cap_g)
+        else:
+            sc = g - 0.02 * math.hypot(p.x - px_pref, p.y - py_pref)
+        if sc > best_score:
+            best_score = sc
+            best_i = i
+    anchor = candidates[best_i]
+    if float(c_gaps[best_i]) <= clearance and n_pts > 0:
+        supported = []
+        for idx_p, p in enumerate(points):
+            if p["name"] in used_names:
+                continue
+            pt = Point(p["xy"])
+            if not any(line.distance(pt) <= .001 for line in contacts):
+                continue
+            if n_pts == 1:
+                g_excl = radius + clearance + 1.0
+            else:
+                ds = np.hypot(pts_xy[:, 0] - pts_xy[idx_p, 0], pts_xy[:, 1] - pts_xy[idx_p, 1]) - pts_r
+                ds[idx_p] = 1e30
+                g_excl = float(ds.min())
+            if g_excl > clearance:
+                sc_s = g_excl - 0.02 * math.hypot(pts_xy[idx_p, 0] - px_pref, pts_xy[idx_p, 1] - py_pref)
+                supported.append((sc_s, p, pt))
         if supported:
-            point = max(supported, key=lambda p: gap(Point(p["xy"]), p["name"])
-                        - .02 * Point(p["xy"]).distance(preferred))
-            return Point(point["xy"]), (circles[point["name"]],), point["name"]
+            _, best_p, best_pt = max(supported, key=lambda x: x[0])
+            return best_pt, (circles[best_p["name"]],), best_p["name"]
     return anchor, (), None
 
 
@@ -1142,7 +1177,14 @@ def shrink_point_labels(requests, specs, placed, unplaced, obstacles, bounds, un
     obstacle_context=LayoutContext(obstacles,drawing['clearance_mm']*unit)
     minimum = drawing['minimum_point_text_mm']
     if drawing.get('uniform_J_font'):
-        best = (list(requests), list(placed), list(unplaced), {})
+        if drawing.get('owner_group_radius_mm', 0) > 0:
+            non_periph_keys = {r.key for r in requests if r.key.startswith('point:') or not specs[r.key].get('peripheral')}
+        else:
+            non_periph_keys = {r.key for r in requests}
+        periph_placed = [p for p in placed if p.key not in non_periph_keys]
+        periph_unplaced = [f for f in unplaced if f['key'] not in non_periph_keys]
+        best = (list(requests), [p for p in placed if p.key in non_periph_keys],
+                [f for f in unplaced if f['key'] in non_periph_keys], {})
         def score(missing):
             keys = {r['key'] for r in missing}
             return (sum(r.critical and r.key in keys for r in requests),
@@ -1151,7 +1193,8 @@ def shrink_point_labels(requests, specs, placed, unplaced, obstacles, bounds, un
             height = size * unit
             trial = [point_request_at_font(r,height,profile)
                      if r.key.startswith('point:') else r for r in requests]
-            labels, missing = layout_labels(trial, obstacles, bounds, drawing['clearance_mm']*unit,
+            sub_trial = [r for r in trial if r.key in non_periph_keys]
+            labels, missing = layout_labels(sub_trial, obstacles, bounds, drawing['clearance_mm']*unit,
                 candidate_limit=256, improve_budget=250,obstacle_context=obstacle_context)
             if score(missing) < score(best[2]) or score(missing) == score(best[2]) and not best[3]:
                 best = (trial, labels, missing, {r.key:height for r in trial if r.key.startswith('point:')})
@@ -1161,7 +1204,7 @@ def shrink_point_labels(requests, specs, placed, unplaced, obstacles, bounds, un
                 break
         for key,height in best[3].items():
             specs[key]['height'] = height
-        return best[0],best[1],best[2],changes
+        return best[0], periph_placed + best[1], periph_unplaced + best[2], changes
     for size in dict.fromkeys((2.0, 1.6, 1.2, minimum)):
         size = max(size, minimum)
         failed = {item['key'] for item in unplaced if item['key'].startswith('point:')}
@@ -1194,6 +1237,10 @@ def recover_point_labels(requests, placed, unplaced, obstacles, branches, geomet
     """Retry a dense external grid; the original ring/region constraints remain."""
     missing={f['key'] for f in unplaced if f['key'].startswith('point:')}
     if not missing:return requests,placed,unplaced,[]
+    if geometry is not None and not geometry.is_empty and float(geometry.length) > 10000.0:
+        pt_reqs = [r for r in requests if r.key.startswith('point:')]
+        if len(pt_reqs) > 120 and not any(r.critical and r.key in missing for r in pt_reqs):
+            return requests, placed, unplaced, []
     from labeling import LayoutContext
     base=list(obstacles)+list(branches)
     base_context=LayoutContext(base,clearance)
@@ -1360,6 +1407,8 @@ def retry_junction_labels(requests,specs,placed,unplaced,obstacles,branches,boun
         return requests,placed,unplaced,[]
     requests=list(requests)
     critical={r.key for r in requests if r.critical and r.key.startswith('point:')}
+    if not any(f['key'] in critical for f in unplaced):
+        return requests,placed,unplaced,[]
     original_heights={r.key:specs[r.key]['height']/unit for r in requests if r.key in critical}
     owners=[p for p in placed if not p.key.startswith('point:')]
     fixed=list(obstacles)+[p.box for p in owners]+list(branches)
@@ -1718,6 +1767,9 @@ def layout_with_separator_gaps(requests, obstacles, bounds, clearance, context_l
         return placed, unplaced, obstacles, context_lines, report
     adjustable = [i for i, source in enumerate(context_sources) if source is not None]
     if not adjustable:
+        return placed, unplaced, obstacles, context_lines, report
+    if all(context_sources[i].get("independent_display_stub") for i in adjustable):
+        report["reason"] = "all_separators_independent_display_stub"
         return placed, unplaced, obstacles, context_lines, report
     report["attempted"] = True
     stubs, retry_obstacles = {}, list(obstacles)
@@ -2192,10 +2244,27 @@ def annotate(features, main, points, output, mode, render=True, profile=None, co
                 try:
                     lab_box = getattr(lab, "box", None)
                     if lab_box is not None and not lab_box.is_empty:
-                        text_obstacles.append(lab_box.buffer(text_pad - 1e-7))
+                        tb = lab_box.buffer(text_pad - 1e-7)
+                        prepare(tb)
+                        text_obstacles.append(tb)
                 except Exception:
                     continue
+            text_obs_tree = STRtree(text_obstacles) if text_obstacles else None
             protected_obstacles = [g.buffer(text_pad + unit) for g in protected]
+            for po in protected_obstacles:
+                prepare(po)
+            prot_obs_tree = STRtree(protected_obstacles) if protected_obstacles else None
+            dc_tree = STRtree(display_context) if display_context else None
+            extra_leader_tree = STRtree(extra_leaders) if extra_leaders else None
+            circle_list = [obstacles[idx] for idx in point_circles.values()]
+            circle_tree = STRtree(circle_list) if circle_list else None
+            other_feats = [f for f in features if f is not main]
+            feat_geoms = [f['geometry'] for f in other_feats]
+            for fg in feat_geoms:
+                prepare(fg)
+            feat_tree = STRtree(feat_geoms) if feat_geoms else None
+            feat_owner_names = [boundary_owner_text(f, profile) for f in other_feats]
+            feat_oids = [f['oid'] for f in other_feats]
             def _refine_clear(line):
                 try:
                     if not frame_check.covers(line):
@@ -2206,26 +2275,39 @@ def annotate(features, main, points, output, mode, render=True, profile=None, co
                             line, (line.coords[0][0], line.coords[0][1]),
                             geometry.boundary, geometry):
                         return False
-                    if any(line.intersects(obs) for obs in text_obstacles):
+                    if text_obs_tree is not None and len(text_obs_tree.query(line, predicate='intersects')):
                         return False
-                    if any(line.intersects(obs) for obs in protected_obstacles):
+                    if prot_obs_tree is not None and len(prot_obs_tree.query(line, predicate='intersects')):
                         return False
-                    root=Point(line.coords[0])
-                    for other_line in display_context:
-                        if other_line.distance(root)<1e-7:continue
-                        if line.distance(other_line)<.15*unit:return False
-                    if not divider_tail_is_readable(line,display_context,unit):return False
-                    if any(line.distance(edge)<.2*unit for edge in extra_leaders):return False
-                    for index in point_circles.values():
-                        circle=obstacles[index]
-                        if not circle.covers(root) and line.distance(circle)<.15*unit:return False
-                    source=next((src for src in context_sources if src and Point(src['anchor']).distance(root)<1e-7),None)
-                    if source:
-                        own=set(source['neighbor_oids'])
-                        names={boundary_owner_text(f,profile) for f in features if f['oid'] in own}
-                        for feature in features:
-                            if feature is main or feature['oid'] in own or boundary_owner_text(feature,profile) in names:continue
-                            if line.relate_pattern(feature['geometry'],'T********'):return False
+                    root = Point(line.coords[0])
+                    if dc_tree is not None:
+                        for di in dc_tree.query(line.buffer(.15 * unit, quad_segs=2)):
+                            other_line = display_context[int(di)]
+                            if other_line.distance(root) < 1e-7:
+                                continue
+                            if line.distance(other_line) < .15 * unit:
+                                return False
+                    if not divider_tail_is_readable(line, display_context, unit):
+                        return False
+                    if extra_leader_tree is not None:
+                        for li in extra_leader_tree.query(line.buffer(.2 * unit, quad_segs=2)):
+                            if line.distance(extra_leaders[int(li)]) < .2 * unit:
+                                return False
+                    if circle_tree is not None:
+                        for ci in circle_tree.query(line.buffer(.15 * unit, quad_segs=2)):
+                            circle = circle_list[int(ci)]
+                            if not circle.covers(root) and line.distance(circle) < .15 * unit:
+                                return False
+                    source = next((src for src in context_sources if src and Point(src['anchor']).distance(root) < 1e-7), None)
+                    if source and feat_tree is not None:
+                        own = set(source['neighbor_oids'])
+                        names = {boundary_owner_text(f, profile) for f in features if f['oid'] in own}
+                        for fi in feat_tree.query(line, predicate='intersects'):
+                            idx_f = int(fi)
+                            if feat_oids[idx_f] in own or feat_owner_names[idx_f] in names:
+                                continue
+                            if line.relate_pattern(feat_geoms[idx_f], 'T********'):
+                                return False
                     return True
                 except Exception:
                     return False
@@ -2307,11 +2389,22 @@ def annotate(features, main, points, output, mode, render=True, profile=None, co
         point_recovery.extend(joint_recovery)
     requests,placed,unplaced,junction_font_exceptions=retry_junction_labels(requests,specs,placed,unplaced,
         obstacles,owner_branch_edges,frame.buffer(-.5*unit),unit,profile)
+    # On ultra-large dense parcels, only re-run recover_joint_points if retry_junction_labels actually altered fonts.
+    _is_huge_dense = (geometry is not None and not geometry.is_empty and float(geometry.length) > 10000.0
+                      and sum(1 for r in requests if r.key.startswith('point:')) > 120)
     if any(f['key'].startswith('point:') for f in unplaced):
-        from point_association import recover_joint_points
-        requests,placed,unplaced,joint_recovery=recover_joint_points(requests,placed,unplaced,
-            obstacles,owner_branch_edges,geometry,frame.buffer(-.5*unit),clearance,unit,specs,profile)
-        point_recovery.extend(joint_recovery)
+        if _is_huge_dense:
+            changed_crit = {e['key'] for e in junction_font_exceptions}
+            if changed_crit:
+                from point_association import recover_joint_points
+                requests,placed,unplaced,joint_recovery=recover_joint_points(requests,placed,unplaced,
+                    obstacles,owner_branch_edges,geometry,frame.buffer(-.5*unit),clearance,unit,specs,profile,only_keys=changed_crit)
+                point_recovery.extend(joint_recovery)
+        else:
+            from point_association import recover_joint_points
+            requests,placed,unplaced,joint_recovery=recover_joint_points(requests,placed,unplaced,
+                obstacles,owner_branch_edges,geometry,frame.buffer(-.5*unit),clearance,unit,specs,profile)
+            point_recovery.extend(joint_recovery)
     if critical_pending_before_recovery and not any(f['key'] in critical_keys for f in unplaced) and any(
             f['key'].startswith('point:') for f in unplaced):
         requests,placed,unplaced,ordinary_recovery=recover_point_labels(requests,placed,unplaced,

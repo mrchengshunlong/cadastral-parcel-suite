@@ -3,8 +3,8 @@ import math
 import numpy as np
 
 
-def minimum_assignment(cost):
-    """Rectangular Hungarian assignment; every row gets a distinct column."""
+def _minimum_assignment_dual(cost):
+    """Rectangular Hungarian assignment returning (assignment, total, u, v) dual potentials."""
     cost=np.asarray(cost,dtype=float)
     rows,columns=cost.shape
     if rows>columns:raise ValueError('More labels than source points')
@@ -20,7 +20,7 @@ def minimum_assignment(cost):
             improved=distance<best[available]
             slots=available[improved];best[slots]=distance[improved];previous[slots]=column
             following=int(available[np.argmin(best[available])]);delta=best[following]
-            if not np.isfinite(delta):return None,float('inf')
+            if not np.isfinite(delta):return None,float('inf'),None,None
             u[matched[used]]+=delta;v[used]-=delta;best[~used]-=delta
             column=following
             if matched[column]==0:break
@@ -29,7 +29,13 @@ def minimum_assignment(cost):
     assignment=np.full(rows,-1,dtype=int)
     for column in range(1,columns+1):
         if matched[column]:assignment[matched[column]-1]=column-1
-    return assignment,float(cost[np.arange(rows),assignment].sum())
+    return assignment,float(cost[np.arange(rows),assignment].sum()),u[1:].copy(),v[1:].copy()
+
+
+def minimum_assignment(cost):
+    """Rectangular Hungarian assignment; every row gets a distinct column."""
+    assignment,total,_,_=_minimum_assignment_dual(cost)
+    return assignment,total
 
 
 def check_joint_association(centers,anchors,relaxed_keys,clearance,ring=None):
@@ -38,9 +44,6 @@ def check_joint_association(centers,anchors,relaxed_keys,clearance,ring=None):
     Unplaced source points remain competitors. Removing a J from the drawing
     can therefore never make a neighboring J silently inherit its location.
     """
-    # Existing locally clear labels outside the repacked neighborhood are not
-    # free to exchange identities. Their source points still compete, so an
-    # unrelated point cannot be borrowed merely because its label was fixed.
     names=sorted(relaxed_keys);points=sorted(anchors)
     if any(key not in centers for key in names):return {'valid':False,'reason':'joint_label_missing','gaps':[]}
     if not names:return {'valid':not relaxed_keys,'reason':'no_labels','gaps':[]}
@@ -49,6 +52,12 @@ def check_joint_association(centers,anchors,relaxed_keys,clearance,ring=None):
     xy=np.asarray([centers[key] for key in names]);source=np.asarray([anchors[key] for key in points])
     cost=np.linalg.norm(xy[:,None,:]-source[None,:,:],axis=2)
     own=np.asarray([lookup[key] for key in names])
+    # Precompute exact per-row margins (O(C^2) only once).
+    margins={}
+    for row,key in enumerate(names):
+        spacing=min((math.dist(anchors[key],pt) for other,pt in anchors.items() if other!=key),default=clearance*20)
+        margins[key]=min(clearance,max(1e-9,spacing*.05))
+    expected_unmasked=float(cost[np.arange(len(names)),own].sum())
     if ring is not None:
         import shapely
         from rust_accel import HAS_RUST, _SEG_CLEAR_CACHE, get_rust_geom, ring_to_poly_cached
@@ -86,6 +95,26 @@ def check_joint_association(centers,anchors,relaxed_keys,clearance,ring=None):
                     if not bval:own_ok=False
                 if not own_ok:
                     return {'valid':False,'reason':'own_point_occluded_by_ring','gaps':[]}
+            # Exact unmasked-dominance theorem: occlusion only increases non-own
+            # edge costs (to +inf). If the unmasked assignment already strictly
+            # proves uniqueness and dual gap > margin for every row, the occluded
+            # graph is guaranteed valid without tracing r_count * c_count rays!
+            u_assign,u_min,u_vec,v_vec=_minimum_assignment_dual(cost)
+            if u_assign is not None and u_min>=expected_unmasked-1e-7:
+                all_dom=True
+                dom_gaps=[]
+                for row,key in enumerate(names):
+                    col=int(own[row])
+                    rc=cost[row]-u_vec[row]-v_vec
+                    rc[col]=np.inf
+                    lb=float(np.min(rc)) if rc.size else float('inf')
+                    if lb<=margins[key]:
+                        all_dom=False;break
+                    dom_gaps.append({'key':key,'alternative_extra_distance':lb if math.isfinite(lb) else None,
+                        'required_margin':margins[key],'alternative_available':math.isfinite(lb)})
+                if all_dom:
+                    return {'valid':True,'reason':'unique_collective_point_assignment','gaps':dom_gaps,
+                        'actual_total':expected_unmasked,'best_total':u_min}
             visible=np.empty((r_count,c_count),dtype=bool)
             miss_s,miss_e,miss_rc=[],[],[]
             for ri,(cx,cy) in enumerate(ctr_list):
@@ -109,16 +138,23 @@ def check_joint_association(centers,anchors,relaxed_keys,clearance,ring=None):
             return {'valid':False,'reason':'own_point_occluded_by_ring','gaps':[]}
         cost[~visible]=np.inf
     expected=float(cost[np.arange(len(names)),own].sum())
-    assignment,minimum=minimum_assignment(cost)
+    assignment,minimum,u_vec,v_vec=_minimum_assignment_dual(cost)
     if assignment is None or minimum<expected-1e-7:
         return {'valid':False,'reason':'another_point_assignment_is_closer','gaps':[],
             'actual_total':expected,'best_total':minimum}
     gaps=[]
-    for key in sorted(relaxed_keys):
-        if key not in centers:return {'valid':False,'reason':'joint_label_missing','gaps':gaps}
-        row=names.index(key);column=lookup[key]
-        spacing=min((math.dist(anchors[key],xy) for other,xy in anchors.items() if other!=key),default=clearance*20)
-        margin=min(clearance,max(1e-9,spacing*.05))
+    for row,key in enumerate(names):
+        column=lookup[key]
+        margin=margins[key]
+        # Exact dual reduced-cost lower bound: forbidding (row, column) increases
+        # optimal total cost by at least min_{j != column} (cost[row,j] - u[row] - v[j]).
+        rc=cost[row]-u_vec[row]-v_vec
+        rc[column]=np.inf
+        lb=float(np.min(rc)) if rc.size else float('inf')
+        if lb>margin:
+            gaps.append({'key':key,'alternative_extra_distance':lb if math.isfinite(lb) else None,
+                'required_margin':margin,'alternative_available':math.isfinite(lb)})
+            continue
         alternative=cost.copy();alternative[row,column]=np.inf
         _,total=minimum_assignment(alternative)
         gap=total-expected
@@ -129,7 +165,7 @@ def check_joint_association(centers,anchors,relaxed_keys,clearance,ring=None):
         'actual_total':expected,'best_total':minimum}
 
 
-def recover_joint_points(requests,placed,unplaced,obstacles,branches,geometry,bounds,clearance,unit,specs=None,profile=None):
+def recover_joint_points(requests,placed,unplaced,obstacles,branches,geometry,bounds,clearance,unit,specs=None,profile=None,only_keys=None):
     """Repack a bounded dense neighborhood, preserving all previously drawn J.
 
     A close label need not individually be nearest to its point when the
@@ -145,7 +181,25 @@ def recover_joint_points(requests,placed,unplaced,obstacles,branches,geometry,bo
     base_context=LayoutContext(list(obstacles)+list(branches),clearance)
     grid_cache={};visibility={}
     missing={f['key'] for f in unplaced if f['key'].startswith('point:')}
+    if not missing:return requests,placed,unplaced,[]
+    if geometry is not None and not geometry.is_empty and float(geometry.length) > 10000.0:
+        pt_reqs = [r for r in requests if r.key.startswith('point:')]
+        if len(pt_reqs) > 120 and not any(r.critical and r.key in missing for r in pt_reqs):
+            return requests, placed, unplaced, []
     targets=sorted((lookup[key] for key in missing),key=lambda r:(not r.critical,r.key))
+    if only_keys is not None:
+        only_set = set(only_keys)
+        targets = [r for r in targets if r.key in only_set]
+        if not targets:
+            return requests, placed, unplaced, []
+    _is_huge_dense = False
+    if geometry is not None and not geometry.is_empty and float(geometry.length) > 10000.0:
+        pt_reqs = [r for r in requests if r.key.startswith('point:')]
+        if len(pt_reqs) > 120:
+            _is_huge_dense = True
+            targets = [r for r in targets if r.critical]
+            if not targets:
+                return requests, placed, unplaced, []
     for target in targets:
         if not any(f['key']==target.key for f in unplaced):continue
         peers=[r for r in requests if r.key.startswith('point:') and r.association_group==target.association_group]
@@ -281,6 +335,8 @@ def recover_joint_points(requests,placed,unplaced,obstacles,branches,geometry,bo
                         if size*unit<specs[r.key]['height']-1e-7}
                     additional=sum(not specs[key].get('ordinary_font_exception') for key in fonts)
                     if fonts and used+additional<=budget and fonts not in variants:variants.append(fonts)
+            if _is_huge_dense and len(variants) > 3:
+                variants = variants[:3]
         solution=None
         for fonts in variants:
             trials=[cad.point_request_at_font(r,fonts[r.key],profile) if r.key in fonts else r for r in variable]

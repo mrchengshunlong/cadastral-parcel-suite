@@ -297,21 +297,29 @@ def _convert(job,dataset,profile,working):
     attempts=[];best=None;draft=None;last_error=None
     for attempt,factor in enumerate((1,1.1)):
         if _STOP.is_set():return None
-        current_scale=math.ceil(scale*factor/10)*10
-        _,frame=cad.map_frame(main['geometry'],profile,current_scale)
+        # Eliminate IEEE-754 drift (e.g., 50000 * 1.1 -> 55000, NOT 55010!)
+        current_scale=math.ceil(round(scale*factor,6)/10)*10
+        from control_rules import adaptive_j_font_mm
+        draw_opts_s=_CONFIG.get('drawing_options') or {}
+        if str(draw_opts_s.get('j_font_mode') or 'auto').lower()=='auto':
+            auto_pt_mm,auto_min_mm=adaptive_j_font_mm(current_scale)
+            scale_profile={**profile,'drawing':{**profile['drawing'],'point_text_mm':auto_pt_mm,'minimum_point_text_mm':auto_min_mm}}
+        else:
+            scale_profile=profile
+        _,frame=cad.map_frame(main['geometry'],scale_profile,current_scale)
         protected_obstacles=[]
-        tpl=cad.template_path(profile)
+        tpl=cad.template_path(scale_profile)
         if tpl:
             _,frame,protected,_=cad.prepare_template(tpl,current_scale,(frame.centroid.x,frame.centroid.y),
-                profile['drawing']['template_base_scale'])
+                scale_profile['drawing']['template_base_scale'])
             unit_m=current_scale/1000
-            protected_obstacles=[g.buffer((profile['drawing']['clearance_mm']+1.5)*unit_m) for g in protected]
+            protected_obstacles=[g.buffer((scale_profile['drawing']['clearance_mm']+1.5)*unit_m) for g in protected]
         from parcel_overrides import overrides_for_parcel
-        parcel_id=str(cad.field_value(main,profile,'parcel_id') or '').strip()
+        parcel_id=str(cad.field_value(main,scale_profile,'parcel_id') or '').strip()
         sep_overrides=overrides_for_parcel(parcel_id)
         features=dataset.neighbors_in_frame(frame)
         if not any(f is main for f in features):features.append(main)
-        neighbors=[{**f,'owner_key':cad.boundary_owner_text(f,profile)} for f in features if f is not main]
+        neighbors=[{**f,'owner_key':cad.boundary_owner_text(f,scale_profile)} for f in features if f is not main]
         try:
             phase_totals={}
             phase=time.perf_counter()
@@ -331,8 +339,30 @@ def _convert(job,dataset,profile,working):
                 locks,_=junction_locks(main['geometry'],context,profile['drawing']['adjacency_tolerance_m'])
                 draw_opts=_CONFIG.get('drawing_options') or {}
                 thin_mode=str(draw_opts.get('thinning_mode') or 'fixed').lower()
+                main_ext_verts=(len(main['geometry'].exterior.coords)-1
+                                if main['geometry'].geom_type=='Polygon'
+                                else max((len(pg.exterior.coords)-1 for pg in getattr(main['geometry'],'geoms',())),default=0))
                 if thin_mode=='none':
                     tolerance=0.0
+                    points,_=cad.make_control_points(main['geometry'],tolerance,locks,'J','northwest_junction',True,
+                        profile['controls']['significant_turn_deg'])
+                elif thin_mode=='adaptive' and main_ext_verts>400:
+                    from thinning_strategies import vw_make_control_points
+                    extra_junc=sum(1 for j in context['junctions'] if j.get('source_vertex_index') is None)
+                    tolerance=max(profile['controls']['tolerance_m'],profile['controls']['paper_tolerance_mm']*current_scale/1000)
+                    points,_=vw_make_control_points(
+                        main['geometry'],
+                        tolerance=tolerance,
+                        locked_by_ring=locks,
+                        target_max_pts=int(draw_opts.get('adaptive_max_pts',100) or 100),
+                        max_area_err_pct=float(draw_opts.get('adaptive_max_area_err_pct',1.5) or 1.5),
+                        extra_locked_count=extra_junc,
+                        junc_dedup_m=0.5*current_scale/1000.0,
+                        prefix=profile['controls'].get('prefix','J'),
+                        start_policy='northwest_junction',
+                        preserve_turns=True,
+                        turn_threshold=profile['controls']['significant_turn_deg'],
+                    )
                 elif thin_mode=='adaptive':
                     from thinning_strategies import choose_adaptive_paper_tolerance_mm
                     adapt_mm=choose_adaptive_paper_tolerance_mm(
@@ -343,10 +373,12 @@ def _convert(job,dataset,profile,working):
                         significant_turn_deg=profile['controls']['significant_turn_deg'],
                     )
                     tolerance=adapt_mm*current_scale/1000
+                    points,_=cad.make_control_points(main['geometry'],tolerance,locks,'J','northwest_junction',True,
+                        profile['controls']['significant_turn_deg'])
                 else:
                     tolerance=max(profile['controls']['tolerance_m'],profile['controls']['paper_tolerance_mm']*current_scale/1000)
-                points,_=cad.make_control_points(main['geometry'],tolerance,locks,'J','northwest_junction',True,
-                    profile['controls']['significant_turn_deg'])
+                    points,_=cad.make_control_points(main['geometry'],tolerance,locks,'J','northwest_junction',True,
+                        profile['controls']['significant_turn_deg'])
                 points,refinement=refine_control_points(points,main['geometry'],context['junctions'],
                     profile['controls']['corner_cluster_mm']*current_scale/1000,
                     inner_direction=profile['controls'].get('inner_numbering_direction','clockwise'))
@@ -363,7 +395,7 @@ def _convert(job,dataset,profile,working):
             phase=time.perf_counter()
             destination=working/str(attempt)/(job['stem']+'.dxf');destination.parent.mkdir()
             try:
-                layout=cad.annotate(features,main,points,destination,'controls',False,profile,context,scale_override=current_scale)
+                layout=cad.annotate(features,main,points,destination,'controls',False,scale_profile,context,scale_override=current_scale)
             finally:
                 dt=time.perf_counter()-phase
                 phase_totals['annotation']=phase_totals.get('annotation',0.0)+dt
@@ -388,7 +420,7 @@ def _convert(job,dataset,profile,working):
             try:
                 if (any(p.get('junction_required') and not any(r['key']=='point:'+p['name'] for r in layout['placements']) for p in points)
                         or any(r['key'].startswith('owner:') for r in layout['unplaced'])):
-                    qa={'profile':profile,'neighbor_context':context,'protected_obstacles':protected_obstacles,
+                    qa={'profile':scale_profile,'neighbor_context':context,'protected_obstacles':protected_obstacles,
                         'separator_overrides':sep_overrides}
                     layout,context,_=reserve_junction_text(None,destination,qa,layout,features,main,points)
             finally:
@@ -397,7 +429,7 @@ def _convert(job,dataset,profile,working):
                 print(json.dumps({'phase':'junction_recovery','seconds':dt}),flush=True)
             phase=time.perf_counter()
             try:
-                context=_refine_display_directions(destination,main,context,layout,features,frame,profile,
+                context=_refine_display_directions(destination,main,context,layout,features,frame,scale_profile,
                     protected_obstacles=protected_obstacles,separator_overrides=sep_overrides)
             finally:
                 dt=time.perf_counter()-phase

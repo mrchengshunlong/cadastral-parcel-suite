@@ -11,25 +11,43 @@ from cartographic_text import display_owner_identity
 
 def _arc_outward_normal(arc, polygon):
     """Weighted average outward unit normal and coherence along an exterior arc."""
-    nx_sum = ny_sum = l_sum = 0.0
+    import numpy as np
+    from shapely import covers as _covers, points as _points, prepare as _prepare
+
+    _prepare(polygon)
     x0, y0, x1, y1 = polygon.bounds
     probe_d = max(min(x1 - x0, y1 - y0) * 1e-4, 1e-3)
+    a_list, b_list = [], []
     for line in line_parts(arc):
         coords = list(line.coords)
-        for a, b in zip(coords, coords[1:]):
-            seg_l = math.hypot(b[0] - a[0], b[1] - a[1])
-            if seg_l <= 1e-9:
-                continue
-            mx, my = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
-            tx, ty = (b[0] - a[0]) / seg_l, (b[1] - a[1]) / seg_l
-            nx, ny = ty, -tx
-            if polygon.covers(Point(mx + nx * probe_d, my + ny * probe_d)):
-                nx, ny = -nx, -ny
-            nx_sum += nx * seg_l
-            ny_sum += ny * seg_l
-            l_sum += seg_l
-    if l_sum <= 1e-9:
+        if len(coords) >= 2:
+            a_list.extend(coords[:-1])
+            b_list.extend(coords[1:])
+    if not a_list:
         return (0.0, 0.0, 0.0)
+    a_arr = np.asarray(a_list, dtype=np.float64)[:, :2]
+    b_arr = np.asarray(b_list, dtype=np.float64)[:, :2]
+    d_arr = b_arr - a_arr
+    seg_l = np.hypot(d_arr[:, 0], d_arr[:, 1])
+    ok = seg_l > 1e-9
+    if not np.any(ok):
+        return (0.0, 0.0, 0.0)
+    a_arr = a_arr[ok]
+    b_arr = b_arr[ok]
+    d_arr = d_arr[ok]
+    seg_l = seg_l[ok]
+    mid = (a_arr + b_arr) * 0.5
+    tx = d_arr[:, 0] / seg_l
+    ty = d_arr[:, 1] / seg_l
+    nx = ty
+    ny = -tx
+    probes = _points(np.column_stack((mid[:, 0] + nx * probe_d, mid[:, 1] + ny * probe_d)))
+    inside = _covers(polygon, probes)
+    nx = np.where(inside, -nx, nx)
+    ny = np.where(inside, -ny, ny)
+    nx_sum = float(np.sum(nx * seg_l))
+    ny_sum = float(np.sum(ny * seg_l))
+    l_sum = float(np.sum(seg_l))
     mag = math.hypot(nx_sum, ny_sum)
     if mag <= 1e-9:
         return (0.0, 0.0, 0.0)
@@ -113,7 +131,8 @@ def northwest_start(coords, junctions=()):
 def significant_turns(coords, tolerance, threshold=60):
     """Observe turns at the thinning scale; cluster the same broad corner."""
     line = LineString([*coords, coords[0]])
-    window = min(max(tolerance, 1e-6), line.length / 12)
+    total_len = line.length
+    window = min(max(tolerance, 1e-6), total_len / 12)
     stations, station = [], 0
     for i, point in enumerate(coords):
         if i:
@@ -121,8 +140,8 @@ def significant_turns(coords, tolerance, threshold=60):
         stations.append(station)
     candidates = []
     index = ArcLengthIndex(line.coords)
-    before = index.interpolate([(at - window) % line.length for at in stations])
-    after = index.interpolate([(at + window) % line.length for at in stations])
+    before = index.interpolate([(at - window) % total_len for at in stations])
+    after = index.interpolate([(at + window) % total_len for at in stations])
     for i, at in enumerate(stations):
         a, b = before[i], after[i]
         ux, uy = coords[i][0] - a[0], coords[i][1] - a[1]
@@ -133,8 +152,10 @@ def significant_turns(coords, tolerance, threshold=60):
             if turn >= threshold:
                 candidates.append((turn, i))
     selected = []
+    min_sep = .75 * window
     for turn, i in sorted(candidates, key=lambda pair: (-pair[0], coords[pair[1]])):
-        if all(min(abs(stations[i] - stations[j]), line.length - abs(stations[i] - stations[j])) >= .75 * window
+        si = stations[i]
+        if all(min(abs(si - stations[j]), total_len - abs(si - stations[j])) >= min_sep
                for _, j in selected):
             selected.append((turn, i))
     return {i: turn for turn, i in selected}

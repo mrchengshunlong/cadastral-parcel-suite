@@ -76,6 +76,22 @@ def complete_junctions(geometry, context, tolerance=.01):
     return result
 
 
+def adaptive_j_font_mm(scale):
+    """Return visually balanced (point_text_mm, minimum_point_text_mm) by map scale.
+
+    Keeps <= 1:2000 identical to classic 2.0/1.6 mm while preventing oversized J
+    labels relative to scaled point circles on large-extent parcels (e.g. 1:50000).
+    """
+    s = float(scale or 0)
+    if s <= 2000:
+        return 2.0, 1.6
+    if s <= 10000:
+        return 1.8, 1.4
+    if s <= 25000:
+        return 1.5, 1.2
+    return 1.3, 1.1
+
+
 def uniform_point_diameter(points, unit, scale, minimum=.4, maximum=1.4):
     nearest = sorted(min(math.dist(p['xy'], q['xy']) / unit for j, q in enumerate(points) if i != j)
                      for i, p in enumerate(points)) if len(points) > 1 else [maximum]
